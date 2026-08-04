@@ -67,6 +67,7 @@ enum class BatteryType {
   StellantisEcmpV2 = 60,
   FiskerOcean = 61,
   Fiat500e = 62,
+  Mg4 = 96, // FIXME: order properly later
   Highest
 };
 
