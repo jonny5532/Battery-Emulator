@@ -5,7 +5,8 @@
 
 #ifndef SMALL_FLASH_DEVICE
 
-// Fiat 500e (2020+, "500BEV", 42 kWh) battery pack with its internal BPCM (TC275, 108s NMC).
+// Fiat 500e (2020+, "500BEV") battery pack with its internal BPCM (TC275, NMC). Two variants with their own
+// BPCM software: 108s1p (60 Ah cells, ~24 kWh) and 96s2p (120 Ah, ~42 kWh); told apart from 0x354.
 // The BPCM switches the pack's own main contactors; this integration plays the vehicle side of
 // the EVCU <-> BPCM interface on the vehicle CAN bus (500 kbit/s) and reads values over UDS.
 // See FIAT-500E-BATTERY.cpp for the protocol, how it was derived and the hardware requirements.
@@ -26,7 +27,7 @@ class Fiat500eBattery : public UdsCanBattery {
   virtual void handle_incoming_can_frame(CAN_frame rx_frame);
   virtual void update_values();
   virtual void transmit_can(unsigned long currentMillis);
-  static constexpr const char* Name = "Fiat 500e 2020+ 42kWh";
+  static constexpr const char* Name = "Fiat 500e 2020+ 24/42kWh";
 
   String get_uds_info_html() override;
 
@@ -66,15 +67,18 @@ class Fiat500eBattery : public UdsCanBattery {
   static uint8_t crc8_j1850(const uint8_t* data, uint8_t len);  // poly 0x1D, init 0xFF, xorout 0xFF
   void send_e2e_frame(CAN_frame& frame, uint8_t counter_byte, uint8_t crc_byte);
 
-  static const int NUMBER_OF_CELLS = 108;
+  static const int MAX_CELLS = 108;
   static const int MAX_CELL_VOLTAGE_MV = 4250;  // BPCM cell limits (DID A026)
   static const int MIN_CELL_VOLTAGE_MV = 2800;
-  static const int MAX_PACK_VOLTAGE_DV = 4590;  // 108 x 4.25 V
-  static const int MIN_PACK_VOLTAGE_DV = 3024;  // 108 x 2.80 V
   static const int MAX_CELL_DEVIATION_MV = 150;
+  static const int NOMINAL_CELL_VOLTAGE_MV = 3650;  // 96 x 120 Ah x 3.65 V = 42 kWh, 108 x 60 Ah x 3.65 V = 24 kWh
+
+  // 108 (the 108s1p build) until 0x354 says otherwise: pack max / cell max = number of cells in series
+  uint8_t number_of_cells = MAX_CELLS;
 
   // UDS DIDs (ReadDataByIdentifier, default session; requests on 0x7E7, responses on 0x7EF).
-  static const uint16_t DID_SOC = 0xA010;               // 6 x u8, 0.4 %/bit; byte 0 = coulomb-counted SOC
+  static const uint16_t DID_SOC = 0xA010;               // 6 x u8, 100/255 %/bit; byte 0 = coulomb-counted SOC
+                                                        // (emulation; OBDb: byte 0 lowest cell, byte 3 pack)
   static const uint16_t DID_CURRENT = 0xA00A;           // 2 x u16, (raw - 0x8000) x 0.05 A, + = charge
   static const uint16_t DID_VOLTAGES = 0xA011;          // u16 [0] = pack voltage, 0.1 V/bit (sum of cells)
   static const uint16_t DID_CELL_MINMAX = 0xA009;       // [2..3] max cell mV, [4..5] min cell mV
@@ -114,8 +118,20 @@ class Fiat500eBattery : public UdsCanBattery {
   uint16_t bc_cell_avg_mV = 0, bc_cell_max_mV = 0, bc_cell_min_mV = 0;
   uint8_t bc_balancing_status = 0;  // 0x2C4 byte 7: 0x01 = idle, 0x04 = balancing (only values seen)
   bool bc_balancing_status_read = false;
-  uint8_t bc_contactor_state = 0;  // 0x150 byte 5 bits 1:0: 0 = open, 1 = precharging, 2 = closed
+  // 0x150 byte 5 bits 2:0: 0 = open, 1 = precharging, 2 = closed, 3 = precharge failed, 4 = locked out
+  uint8_t bc_contactor_state = 0;
   bool bc_contactor_state_read = false;
+  // 0x150, from the BPCM firmware's COM tables (bench log: CRC good on every frame). Not used for control yet:
+  // current sign under load not confirmed.
+  uint16_t bc_current_raw = 0;    // 14 bit, 0.1 A, -512.1 A offset
+  uint16_t bc_voltage_raw = 0;    // 12 bit, 0.1 V, +180 V offset
+  uint8_t bc_hvil_state[2] = {};  // loop A, loop B: 1 = OK, 2 = interrupted, 3 = fault
+  uint8_t bc_iso_state[2] = {};   // two isolation results: 0 = none yet, 1 = OK, 2 = fault
+
+  // 0x306 / 0x353 (vehicle log: SOH 93.4 %, 111.9 Ah on a 96s2p pack)
+  uint16_t bc_soc_pptt = 0xFFFF;  // 0xFFFF = not received yet
+  uint16_t bc_soh_pptt = 10000;
+  uint16_t bc_capacity_dAh = 0;  // 0 = not received yet
 
   uint8_t e2e_counter = 0;
   unsigned long previousMillis20 = 0;
@@ -123,6 +139,7 @@ class Fiat500eBattery : public UdsCanBattery {
   // Vehicle (EVCU) frames the BPCM requires. All three carry a 4-bit rolling counter in the high
   // nibble of the byte before the CRC and a CRC-8 SAE J1850 over the preceding bytes.
   //  0x0B4 (DLC 7): byte 1 bit 2 = HV request, byte 2 bits 7:5 = power mode (3 = run).
+  //    Byte 1 bit 3 = 1 suspends the BPCM's isolation measurement (input enabled by its calibration); not sent.
   //  0x108: no content needed (zeros).
   //  0x1D8: byte 4 bits 7:5 = contactor request: 1 = close, 0 = open, 2 = emergency open.
   CAN_frame F5_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x00, 0x04, 0x60, 0, 0, 0, 0}};

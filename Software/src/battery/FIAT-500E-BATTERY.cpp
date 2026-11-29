@@ -1,6 +1,7 @@
 #include "FIAT-500E-BATTERY.h"
 #include <Arduino.h>
 #include "../communication/can/comm_can.h"
+#include "../communication/contactorcontrol/comm_contactorcontrol.h"
 #include "../datalayer/datalayer.h"
 #include "../devboard/utils/events.h"
 #include "../devboard/utils/logging.h"
@@ -38,12 +39,20 @@ them with the contactors open.
 BPCM broadcast frames (can0): 0x0E0 0x107 0x150 0x151 0x1D0 0x220 0x2C3 0x2C4 0x2C6 0x305 0x306
 0x307 0x312 0x352 0x353 0x354 0x356 0x3E8 0x3EA 0x3EB 0x3EC 0x3ED 0x63F. Decoded so far:
   - 0x220: bytes 0-1 / 2-3 / 4-5 (13 bits, big-endian) = average / max / min cell voltage, mV.
-  - 0x150 (10 ms): byte 5 bits 1:0 = contactor state, 0 open / 1 precharging / 2 closed.
+  - 0x150 (10 ms, E2E: CRC in byte 7 over bytes 0-6, counter in byte 6 bits 7:4): byte 5 bits 2:0 =
+    contactor state, 0 open / 1 precharging / 2 closed / 3 precharge failed / 4 locked out.
+    Also, from the firmware's COM signal table: bytes 1-2 (14 bits) current, 0.1 A - 512.1 A; bytes 3-4
+    (12 bits) HV voltage, 0.1 V + 180 V; byte 5 bits 4:3 / byte 3 bits 7:6 = HVIL loop A / B (1 OK,
+    2 interrupted, 3 fault); byte 6 bits 1:0 / 3:2 = two isolation results (0 none, 1 OK, 2 fault).
   - 0x2C4 (1 s): byte 7 = balancing status, 0x01 idle / 0x04 balancing (0x00 during start-up);
     bytes 0-6 always 0 in the real log and in emulation.
-  - 0x307: bytes 4-6 = AFE temperatures, deg C + 40.
-  Pack voltage, current and SOC are not in the broadcast frames that could be identified, so they come
-  from UDS.
+  - 0x306: byte 2 = SOH (combined), 0.2 %/bit + 50 %, 255 = invalid; byte 3 = SOH (resistance-based);
+    bytes 4 / 5 = max / min cell SOC, 100/255 %; byte 6 bits 3:0 + byte 7 = pack SOC, 100/4095 %.
+  - 0x307: bytes 4-6 = min / max / average temperature, deg C + 40.
+  - 0x353: byte 4 bits 2:0 + byte 5 = present capacity, 0.1 Ah (2047 or byte 6 bit 6 = invalid).
+  - 0x354: byte 0 bit 0 + byte 1 = pack max voltage, 1 V + 175 V; byte 4 bits 4:0 + byte 5 = cell max mV.
+    Their ratio gives the variant: 460 V / 4.258 V = 108 (bench, this firmware), 409 V / 4.258 V = 96 (car).
+  Pack voltage and the current used for control come from UDS.
 
 Balancing is decided by the BPCM itself (cells >= 2 % SOC and >= 5 mV above the lowest cell for
 225 s of a 300 s window; odd/even cells alternate every 3 s). It is reported by 0x2C4 byte 7
@@ -56,7 +65,8 @@ result with them open; 4194 = not measured. These are the BPCM's own values befo
 curve (in emulation 1 MOhm reads ~1218, 2 MOhm ~2032, 10 MOhm ~8542). Its fault threshold (P1E1B)
 is 500 Ohm/V after that curve.
 
-TODO (not identified yet): SOH, usable capacity.
+SOH and present capacity come from 0x306 / 0x353 (OBDb also lists DID A029: SOH and nominal / present
+capacity, not used here).
 */
 
 uint8_t Fiat500eBattery::crc8_j1850(const uint8_t* data, uint8_t len) {
@@ -77,12 +87,22 @@ void Fiat500eBattery::send_e2e_frame(CAN_frame& frame, uint8_t counter_byte, uin
 }
 
 void Fiat500eBattery::update_values() {
-  if (soc_raw != 0xFF) {  // 0xFF = not read yet
-    // 0.4 %/bit -> pptt. The BPCM can report slightly over 100 % (e.g. 0xFE) after a full charge.
-    datalayer_battery->status.real_soc = min(soc_raw * 40, 10000);
+  datalayer_battery->info.number_of_cells = number_of_cells;
+  datalayer_battery->info.max_design_voltage_dV = number_of_cells * MAX_CELL_VOLTAGE_MV / 100;
+  datalayer_battery->info.min_design_voltage_dV = number_of_cells * MIN_CELL_VOLTAGE_MV / 100;
+  // Present capacity from 0x353, else the nominal 60 Ah (108s1p) / 120 Ah (96s2p)
+  uint32_t capacity_dAh = bc_capacity_dAh ? bc_capacity_dAh : (number_of_cells == MAX_CELLS ? 600 : 1200);
+  datalayer_battery->info.total_capacity_Wh = capacity_dAh * number_of_cells * NOMINAL_CELL_VOLTAGE_MV / 10000;
+
+  if (bc_soc_pptt != 0xFFFF) {
+    datalayer_battery->status.real_soc = bc_soc_pptt;  // 0x306 pack SOC
+  } else if (soc_raw != 0xFF) {                        // 0xFF = not read yet
+    // 100/255 %/bit, as the SOC bytes of 0x306 (OBDb lists byte 3 of A010 as the pack SOC, byte 0 as the
+    // lowest cell). Can read slightly over 100 % after a full charge.
+    datalayer_battery->status.real_soc = min(soc_raw * 10000 / 255, 10000);
   }
 
-  datalayer_battery->status.soh_pptt = 10000;  // TODO: SOH DID not identified yet
+  datalayer_battery->status.soh_pptt = bc_soh_pptt;
 
   if (pack_voltage_dV > 0) {
     datalayer_battery->status.voltage_dV = pack_voltage_dV;
@@ -113,6 +133,28 @@ void Fiat500eBattery::update_values() {
   }
   if (min_mV > 0 && min_mV < 5000) {
     datalayer_battery->status.cell_min_voltage_mV = min_mV;
+  }
+
+  // Pack-internal contactors: the DC bus is live only when the BPCM reports closed. Guarded so the GPIO
+  // contactor state machine stays authoritative when enabled.
+  if (!contactor_control_enabled && battery_index == 1) {
+    datalayer.system.status.dc_bus_live = bc_contactor_state_read && bc_contactor_state == 2;
+  }
+
+  if (bc_contactor_state == 3 || bc_contactor_state == 4) {
+    // 3 = precharge failed, 4 = locked out: the BPCM will not close again until it restarts
+    set_event(EVENT_PRECHARGE_FAILURE, bc_contactor_state);
+  } else {
+    clear_event(EVENT_PRECHARGE_FAILURE);
+  }
+
+  // ponytail: HVIL states are only shown in the HTML; EVENT_HVIL_FAILURE is an ERROR and the decode is
+  // unconfirmed on a running pack. Raise it once a pack shows 1 with the loop closed and 2 with it open.
+
+  if (bc_iso_state[0] == 2 || bc_iso_state[1] == 2) {
+    set_event(EVENT_BATTERY_ISOLATION, 0, battery_index);
+  } else {
+    clear_event(EVENT_BATTERY_ISOLATION, battery_index);
   }
 
   if (contactor_enable_read && contactor_enable != 0xFF) {
@@ -167,8 +209,19 @@ String Fiat500eBattery::get_uds_info_html() {
   else if (bc_contactor_state == 0)   content << "open";
   else if (bc_contactor_state == 1)   content << "precharging";
   else if (bc_contactor_state == 2)   content << "closed";
-  else                                content << "unknown (3)";
+  else if (bc_contactor_state == 3)   content << "precharge failed (restart the pack)";
+  else if (bc_contactor_state == 4)   content << "locked out (restart the pack)";
+  else                                content << "unknown (" << bc_contactor_state << ")";
   content << "</h4>";
+  content << "<h4>Pack variant (0x354): " << number_of_cells << "s, capacity " << bc_capacity_dAh / 10 << "."
+          << bc_capacity_dAh % 10 << " Ah (0x353)</h4>"
+             "<h4>SOH (0x306): " << bc_soh_pptt / 100 << "." << (bc_soh_pptt / 10) % 10 << " %</h4>"
+             "<h4>0x150 current / HV voltage (unverified): " << (int)bc_current_raw - 5121 << " dA / "
+          << bc_voltage_raw + 1800 << " dV</h4>"
+             "<h4>0x150 HVIL loop A / B: " << bc_hvil_state[0] << " / " << bc_hvil_state[1]
+          << " (1 OK, 2 interrupted, 3 fault)</h4>"
+             "<h4>0x150 isolation results: " << bc_iso_state[0] << " / " << bc_iso_state[1]
+          << " (0 none, 1 OK, 2 fault)</h4>";
   content << "<h4>Balancing: ";
   if (!bc_balancing_status_read)          content << "status not received yet";
   else if (bc_balancing_status == 0x04)   content << "active";
@@ -207,10 +260,54 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       bc_cell_max_mV = ((rx_frame.data.u8[2] << 8) | rx_frame.data.u8[3]) & 0x1FFF;
       bc_cell_min_mV = ((rx_frame.data.u8[4] << 8) | rx_frame.data.u8[5]) & 0x1FFF;
       break;
-    case 0x150:  // byte 5 bits 1:0: contactor state, 10 ms
+    case 0x150:  // contactor state and safety status, 10 ms, E2E
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      bc_contactor_state = rx_frame.data.u8[5] & 0x03;
+      if (crc8_j1850(rx_frame.data.u8, 7) != rx_frame.data.u8[7]) {
+        datalayer_battery->status.CAN_error_counter++;
+        break;
+      }
+      bc_contactor_state = rx_frame.data.u8[5] & 0x07;
       bc_contactor_state_read = true;
+      bc_current_raw = (rx_frame.data.u8[1] & 0x3F) << 8 | rx_frame.data.u8[2];
+      bc_voltage_raw = (rx_frame.data.u8[3] & 0x0F) << 8 | rx_frame.data.u8[4];
+      bc_hvil_state[0] = (rx_frame.data.u8[5] >> 3) & 0x03;
+      bc_hvil_state[1] = (rx_frame.data.u8[3] >> 6) & 0x03;
+      bc_iso_state[0] = rx_frame.data.u8[6] & 0x03;
+      bc_iso_state[1] = (rx_frame.data.u8[6] >> 2) & 0x03;
+      break;
+    case 0x306:  // SOC and SOH
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      {
+        uint16_t soc = (rx_frame.data.u8[6] & 0x0F) << 8 | rx_frame.data.u8[7];
+        if (soc != 0) {  // 0 only before the BPCM has filled it in
+          bc_soc_pptt = (uint32_t)soc * 10000 / 4095;
+        }
+      }
+      if (rx_frame.data.u8[2] != 0xFF) {
+        bc_soh_pptt = rx_frame.data.u8[2] * 20 + 5000;
+      }
+      break;
+    case 0x353:  // present capacity
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      {
+        uint16_t capacity = (rx_frame.data.u8[4] & 0x07) << 8 | rx_frame.data.u8[5];
+        if (capacity != 2047 && !(rx_frame.data.u8[6] & 0x40)) {
+          bc_capacity_dAh = capacity;
+        }
+      }
+      break;
+    case 0x354:  // BPCM limits; pack max / cell max = cells in series
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      {
+        uint32_t pack_max_V = ((rx_frame.data.u8[0] & 0x01) << 8 | rx_frame.data.u8[1]) + 175;
+        uint32_t cell_max_mV = (rx_frame.data.u8[4] & 0x1F) << 8 | rx_frame.data.u8[5];
+        if (cell_max_mV > 0) {
+          uint32_t cells = (pack_max_V * 1000 + cell_max_mV / 2) / cell_max_mV;
+          if (cells >= 90 && cells <= MAX_CELLS) {
+            number_of_cells = cells;
+          }
+        }
+      }
       break;
     case 0x2C4:  // byte 7: balancing status, 1 s
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
@@ -224,12 +321,9 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
     case 0x2C3:
     case 0x2C6:
     case 0x305:
-    case 0x306:
     case 0x307:
     case 0x312:
     case 0x352:
-    case 0x353:
-    case 0x354:
     case 0x356:
     case 0x3E8:
     case 0x3EA:
@@ -332,7 +426,7 @@ uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t
     default:
       if (pid >= DID_CELLS_FIRST && pid <= DID_CELLS_LAST && length >= 24) {
         int base = (pid - DID_CELLS_FIRST) * 12;
-        for (int i = 0; i < 12 && base + i < NUMBER_OF_CELLS; i++) {
+        for (int i = 0; i < 12 && base + i < number_of_cells; i++) {
           datalayer_battery->status.cell_voltages_mV[base + i] = (data[2 * i] << 8) | data[2 * i + 1];
         }
       }
@@ -427,10 +521,10 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
 void Fiat500eBattery::setup(void) {
   strncpy(datalayer.system.info.battery_protocol, Name, 63);
   datalayer.system.info.battery_protocol[63] = '\0';
-  datalayer_battery->info.number_of_cells = NUMBER_OF_CELLS;
-  datalayer_battery->info.total_capacity_Wh = 42000;
-  datalayer_battery->info.max_design_voltage_dV = MAX_PACK_VOLTAGE_DV;
-  datalayer_battery->info.min_design_voltage_dV = MIN_PACK_VOLTAGE_DV;
+  // Variant-dependent values (cells, design voltages, capacity) are set in update_values()
+  datalayer_battery->info.number_of_cells = number_of_cells;
+  datalayer_battery->info.max_design_voltage_dV = number_of_cells * MAX_CELL_VOLTAGE_MV / 100;
+  datalayer_battery->info.min_design_voltage_dV = number_of_cells * MIN_CELL_VOLTAGE_MV / 100;
   datalayer_battery->info.max_cell_voltage_mV = MAX_CELL_VOLTAGE_MV;
   datalayer_battery->info.min_cell_voltage_mV = MIN_CELL_VOLTAGE_MV;
   datalayer_battery->info.max_cell_voltage_deviation_mV = MAX_CELL_DEVIATION_MV;
