@@ -32,13 +32,14 @@ class Fiat500eBattery : public UdsCanBattery {
 
   // Writes DID 0xA004 "Enable HV Battery Contactors" = 0xFF (extended session, no security
   // access). This is the service step run after a pack replacement. A pack removed from a vehicle
-  // stores 0x00 there and will then never close its contactors. Not started automatically: call it
-  // once, e.g. from a UI action, when get_uds_info_html() shows "contactors disabled".
-  void request_enable_contactors() { start_sequence(STATE_ENABLE_SESSION); }
+  // stores 0x00 there and will then never close its contactors. This runs automatically, once per
+  // boot, the first time A004 is read as anything other than 0xFF. Calling this starts it again.
+  void request_enable_contactors();
 
  protected:
   uint16_t handle_pid(uint16_t pid, uint32_t value, const uint8_t* data, uint16_t length) override;
   void on_uds_sequence_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len) override;
+  void on_uds_sequence_timeout(uint16_t state) override;
 
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
@@ -46,7 +47,21 @@ class Fiat500eBattery : public UdsCanBattery {
   enum : uint16_t {
     STATE_ENABLE_SESSION = 1,  // 10 03
     STATE_ENABLE_WRITE,        // 2E A0 04 FF
+    STATE_ENABLE_DEFAULT,      // 10 01, back to the default session
   };
+
+  // Progress of the A004 write (see request_enable_contactors()).
+  enum class EnableWrite : uint8_t {
+    NotNeeded,  // not attempted (A004 not read yet, or read as 0xFF)
+    Pending,    // queued or in progress
+    Done,       // positive response to 2E
+    Rejected,   // negative response to 10 03 or 2E, see enable_write_nrc
+    TimedOut,   // no response to 10 03 or 2E
+  };
+  EnableWrite enable_write = EnableWrite::NotNeeded;
+  bool enable_write_attempted = false;  // the automatic write only runs once per boot
+  uint8_t enable_write_sid = 0;         // request SID that failed (0x10 / 0x2E)
+  uint8_t enable_write_nrc = 0;
 
   static uint8_t crc8_j1850(const uint8_t* data, uint8_t len);  // poly 0x1D, init 0xFF, xorout 0xFF
   void send_e2e_frame(CAN_frame& frame, uint8_t counter_byte, uint8_t crc_byte);

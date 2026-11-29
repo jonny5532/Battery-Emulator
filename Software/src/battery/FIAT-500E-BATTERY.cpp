@@ -3,6 +3,7 @@
 #include "../communication/can/comm_can.h"
 #include "../datalayer/datalayer.h"
 #include "../devboard/utils/events.h"
+#include "../devboard/utils/logging.h"
 
 #ifndef SMALL_FLASH_DEVICE
 
@@ -114,9 +115,9 @@ void Fiat500eBattery::update_values() {
     datalayer_battery->status.cell_min_voltage_mV = min_mV;
   }
 
-  if (contactor_enable_read && contactor_enable == 0x00) {
-    // The pack has its contactors disabled (stored when it was removed from a vehicle); it will
-    // never close until DID A004 is written, see request_enable_contactors().
+  if (contactor_enable_read && contactor_enable != 0xFF) {
+    // The pack has its contactors disabled (service disable, stored when it was removed from a
+    // vehicle); it will never close until DID A004 is written, see request_enable_contactors().
     set_event(EVENT_BATTERY_CAUTION, 0xA004, battery_index);
   } else {
     clear_event(EVENT_BATTERY_CAUTION, battery_index);
@@ -131,7 +132,7 @@ inline String& operator<<(String& str, const T& value) {
 
 String Fiat500eBattery::get_uds_info_html() {
   String content;
-  content.reserve(1400);
+  content.reserve(1600);
   // clang-format off
   content << "<h4>SOC raw: "              << soc_raw            << " (0.4 %/bit)</h4>"
              "<h4>Current raw: "          << current_raw        << " (0x8000 = 0 A, 0.05 A/bit)</h4>"
@@ -141,10 +142,26 @@ String Fiat500eBattery::get_uds_info_html() {
              "<h4>Charge / discharge current limit: " << charge_limit_cA / 100 << " / " << discharge_limit_cA / 100 << " A</h4>"
              "<h4>Temperature min / max: " << temp_min_C << " / " << temp_max_C << " &deg;C</h4>";
   content << "<h4>Contactors: ";
-  if (!contactor_enable_read)        content << "enable flag not read yet";
-  else if (contactor_enable == 0x00) content << "DISABLED (DID A004 = 00, run the enable procedure)";
-  else                               content << "enabled";
+  if (!contactor_enable_read)        content << "enable flag (DID A004) not read yet";
+  else if (contactor_enable == 0xFF) content << "enabled (DID A004 = FF)";
+  else {
+    char hex[4];
+    snprintf(hex, sizeof(hex), "%02X", contactor_enable);
+    content << "DISABLED for service (DID A004 = " << hex << ")";
+  }
   content << "</h4>";
+  if (enable_write != EnableWrite::NotNeeded) {
+    content << "<h4>Contactor enable write (A004 = FF): ";
+    if (enable_write == EnableWrite::Pending)       content << "in progress";
+    else if (enable_write == EnableWrite::Done)     content << "accepted, power-cycle the pack for it to take effect";
+    else if (enable_write == EnableWrite::TimedOut) content << "FAILED, no response";
+    else {
+      char hex[24];
+      snprintf(hex, sizeof(hex), "%02X, NRC 0x%02X", enable_write_sid, enable_write_nrc);
+      content << "REJECTED (request " << hex << ")";
+    }
+    content << "</h4>";
+  }
   content << "<h4>Contactor state: ";
   if (!bc_contactor_state_read)       content << "not received yet";
   else if (bc_contactor_state == 0)   content << "open";
@@ -283,6 +300,12 @@ uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t
       if (length >= 1) {
         contactor_enable = data[0];
         contactor_enable_read = true;
+        if (contactor_enable != 0xFF && !enable_write_attempted) {
+          // Service disable set: write it back to enabled, once per boot.
+          logging.printf("[Fiat 500e] Contactors disabled for service (DID A004 = %02X), attempting enable\n",
+                         contactor_enable);
+          request_enable_contactors();
+        }
       }
       break;
     case DID_ISOLATION:
@@ -323,12 +346,35 @@ uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t
   return 0;
 }
 
+void Fiat500eBattery::request_enable_contactors() {
+  if (start_sequence(STATE_ENABLE_SESSION)) {
+    enable_write_attempted = true;
+    enable_write = EnableWrite::Pending;
+  }
+  // else another sequence (e.g. a DTC read) is queued; the next A004 read tries again.
+}
+
 void Fiat500eBattery::on_uds_sequence_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len) {
+  if (sid == 0x7F) {  // negative response: data = 7F <request SID> <NRC>
+    if (state == STATE_ENABLE_SESSION || state == STATE_ENABLE_WRITE) {
+      enable_write = EnableWrite::Rejected;
+      enable_write_sid = len >= 2 ? data[1] : 0;
+      enable_write_nrc = len >= 3 ? data[2] : 0;
+      logging.printf("[Fiat 500e] Contactor enable rejected: request %02X, NRC %02X\n", enable_write_sid,
+                     enable_write_nrc);
+    }
+    return;  // STATE_ENABLE_DEFAULT: nothing to do, the session times out on its own
+  }
+
   switch (state) {
     case STATE_ENABLE_SESSION: {
       if (sid == 0) {                  // sequence start
         const uint8_t session = 0x03;  // extended diagnostic session
-        send_sequence_message(STATE_ENABLE_SESSION, static_cast<SID>(0x10), &session, 1);
+        if (!send_sequence_message(STATE_ENABLE_SESSION, static_cast<SID>(0x10), &session, 1)) {
+          // Couldn't send (bus busy / paused): allow the next A004 read to try again.
+          enable_write_attempted = false;
+          enable_write = EnableWrite::NotNeeded;
+        }
       } else if (sid == 0x50) {
         const uint8_t write[] = {0xA0, 0x04, 0xFF};  // DID A004 = FF
         send_sequence_message(STATE_ENABLE_WRITE, static_cast<SID>(0x2E), write, sizeof(write));
@@ -338,11 +384,22 @@ void Fiat500eBattery::on_uds_sequence_step(uint16_t state, uint8_t sid, const ui
     case STATE_ENABLE_WRITE:
       if (sid == 0x6E) {
         // Written to NvM; the BPCM reads it once at start-up, so it takes effect after a power cycle.
-        contactor_enable = 0xFF;
+        // contactor_enable is left as last read; the PID scan reads A004 back.
+        enable_write = EnableWrite::Done;
+        logging.println("[Fiat 500e] Contactor enable written (A004 = FF), takes effect after a pack power cycle");
+        const uint8_t session = 0x01;  // back to the default session
+        send_sequence_message(STATE_ENABLE_DEFAULT, static_cast<SID>(0x10), &session, 1);
       }
       break;
     default:
       break;
+  }
+}
+
+void Fiat500eBattery::on_uds_sequence_timeout(uint16_t state) {
+  if (state == STATE_ENABLE_SESSION || state == STATE_ENABLE_WRITE) {
+    enable_write = EnableWrite::TimedOut;
+    logging.println("[Fiat 500e] Contactor enable failed: no response");
   }
 }
 
