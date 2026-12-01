@@ -97,6 +97,15 @@ static constexpr uint32_t BAL_IGNORE_CAN_ERRORS_MS = 10000;
 static constexpr uint16_t DID_RTC = 0xB06D;           // year-2000, month, day, h, m, s
 static constexpr uint16_t DID_RUNNING_TIME = 0xB064;  // u32 seconds, float32-quantised
 
+// Milliseconds from t to now, or 0 if t is later than now. Needed because the two clocks differ:
+// balancing_tick() gets Battery-Emulator's currentMillis, read at the top of the main loop, but
+// timestamps are taken with millis() (in bal_set_phase(), the CAN receive handlers, ...), which
+// can be a few ms ahead. A plain now - t then wraps to ~4.29e9: that made OPENING time out on its
+// very first tick on real hardware.
+static unsigned long bal_since(unsigned long now, unsigned long t) {
+  return (long)(now - t) > 0 ? now - t : 0;
+}
+
 // Seconds from 2000-01-01 00:00:00 (BMU clock, no time zone).
 static int32_t bal_days_from_civil(int y, unsigned m, unsigned d) {
   y -= m <= 2;
@@ -340,10 +349,10 @@ void MgGen1Battery::bal_step_failed(uint16_t state, const char* why) {
 }
 
 void MgGen1Battery::bal_track_bmu_frame(unsigned long now) {
-  if (bal_last_bmu_frame_ms != 0 && now - bal_last_bmu_frame_ms > BAL_FRAME_GAP_MS) {
-    bal_last_gap_ms = now - bal_last_bmu_frame_ms;
+  if (bal_last_bmu_frame_ms != 0 && bal_since(now, bal_last_bmu_frame_ms) > BAL_FRAME_GAP_MS) {
+    bal_last_gap_ms = bal_since(now, bal_last_bmu_frame_ms);
     bal_frames_back_ms = now;
-    const bool after_reset = bal_reset_sent_ms != 0 && now - bal_reset_sent_ms < 30000;
+    const bool after_reset = bal_reset_sent_ms != 0 && bal_since(now, bal_reset_sent_ms) < 30000;
     if (after_reset) {
       bal_gap_since_reset = true;
       // Attach to the newest boot record if it belongs to this reset.
@@ -501,7 +510,7 @@ void MgGen1Battery::bal_on_step(uint16_t state, uint8_t sid, const uint8_t* data
     }
 
     case MG_STATE_BAL_RESET:
-      bal_log("51 01 received %lu ms after 11 01", (unsigned long)(now - bal_reset_sent_ms));
+      bal_log("51 01 received %lu ms after 11 01", (unsigned long)bal_since(now, bal_reset_sent_ms));
       bal_after_reset_reply(now, true);
       break;
 
@@ -567,7 +576,7 @@ void MgGen1Battery::bal_on_timeout(uint16_t state) {
   }
   const unsigned long now = millis();
   if (state == MG_STATE_BAL_RESET) {
-    const bool silent_now = bal_last_bmu_frame_ms != 0 && now - bal_last_bmu_frame_ms > BAL_FRAME_GAP_MS;
+    const bool silent_now = bal_last_bmu_frame_ms != 0 && bal_since(now, bal_last_bmu_frame_ms) > BAL_FRAME_GAP_MS;
     if (bal_gap_since_reset || silent_now) {
       bal_log("no 51 01, but the BMU went silent after 11 01: assuming it reset");
       bal_after_reset_reply(now, false);
@@ -587,7 +596,7 @@ void MgGen1Battery::bal_after_clock_read(unsigned long now) {
 
   // A clock that jumped back means the RTC lost power: the stored stamp is meaningless.
   if (bal_last_clock != 0) {
-    const uint32_t expected = bal_last_clock + (uint32_t)((now - bal_last_clock_ms) / 1000);
+    const uint32_t expected = bal_last_clock + (uint32_t)(bal_since(now, bal_last_clock_ms) / 1000);
     if (R + 5 < expected) {
       bal_restart_count++;
       bal_log("clock %s is %lu s BEHIND the expected value: RTC lost power? Restarting with a new first reset", buf,
@@ -609,7 +618,7 @@ void MgGen1Battery::bal_after_clock_read(unsigned long now) {
   // Did the current boot live long enough to write a new stamp? R_ms is earlier than the
   // real boot, so this errs on the side of assuming it did.
   if (bal_R_ms != 0) {
-    const uint32_t lived_s = (uint32_t)((now - bal_R_ms) / 1000);
+    const uint32_t lived_s = (uint32_t)(bal_since(now, bal_R_ms) / 1000);
     const uint32_t limit = bal_boot_kind == BAL_KIND_HEADSTART ? BAL_HEADSTART_STAMP_WRITE_S : BAL_STAMP_WRITE_S;
     if (lived_s >= limit) {
       bal_restart_count++;
@@ -701,7 +710,7 @@ void MgGen1Battery::bal_schedule_next_loop_reset() {
 // ---- The state machine (called from transmit_can) ----
 
 void MgGen1Battery::balancing_tick(unsigned long now) {
-  if (now - bal_last_tick_ms < 100) {
+  if (bal_since(now, bal_last_tick_ms) < 100) {
     return;
   }
   bal_last_tick_ms = now;
@@ -759,7 +768,7 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
   }
 
   // Sequence watchdog.
-  if (bal_seq_running && now - bal_seq_started_ms > BAL_SEQ_WATCHDOG_MS) {
+  if (bal_seq_running && bal_since(now, bal_seq_started_ms) > BAL_SEQ_WATCHDOG_MS) {
     bal_step_failed(bal_postboot_due_ms != 0 && bal_phase != BAL_HEADSTART_RESET && bal_phase != BAL_LOOP_RESET &&
                             bal_phase != BAL_FINAL_RESET
                         ? MG_STATE_BAL_POST_START
@@ -776,7 +785,7 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
     }
   }
 
-  const bool bmu_297_fresh = bal_last_297_ms != 0 && now - bal_last_297_ms < 1000;
+  const bool bmu_297_fresh = bal_last_297_ms != 0 && bal_since(now, bal_last_297_ms) < 1000;
 
   switch (bal_phase) {
     case BAL_OPENING: {
@@ -793,7 +802,7 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
           bal_open_ok_since_ms = now;
         }
         snprintf(bal_status, sizeof(bal_status), "BMU reports open, settling");
-        if (now - bal_open_ok_since_ms >= BAL_OPEN_SETTLE_MS) {
+        if (bal_since(now, bal_open_ok_since_ms) >= BAL_OPEN_SETTLE_MS) {
           bal_open_ok_since_ms = 0;
           if (bal_T0 != 0) {
             // Recovery after a failed confirm: T0 is still valid.
@@ -804,7 +813,7 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
           break;
         }
       }
-      if (now - bal_phase_since_ms > BAL_OPEN_TIMEOUT_MS) {
+      if (bal_since(now, bal_phase_since_ms) > BAL_OPEN_TIMEOUT_MS) {
         bal_set_phase(BAL_ERROR, "the contactors didn't report open in time");
       }
       break;
@@ -821,8 +830,8 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
           bal_retry_at_ms = now + 100;  // another sequence is queued; try again shortly
         }
       }
-      if (bal_R_ms != 0 && bal_boot_kind != BAL_KIND_HEADSTART && now - bal_R_ms > BAL_LOOP_DEADLINE_S * 1000UL &&
-          !bal_deadline_warned) {
+      if (bal_R_ms != 0 && bal_boot_kind != BAL_KIND_HEADSTART &&
+          bal_since(now, bal_R_ms) > BAL_LOOP_DEADLINE_S * 1000UL && !bal_deadline_warned) {
         bal_deadline_warned = true;
         bal_log("WARNING: past the R + %u s soft deadline and the reset hasn't happened yet",
                 (unsigned)BAL_LOOP_DEADLINE_S);
@@ -838,10 +847,11 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
       break;
 
     case BAL_FINAL_HOLD: {
-      const bool reply_ok = now - bal_reset_reply_ms >= BAL_FINAL_HOLD_AFTER_REPLY_MS;
-      const bool frames_ok = bal_gap_since_reset ? (bal_frames_back_ms >= bal_reset_reply_ms &&
-                                                    now - bal_frames_back_ms >= BAL_FINAL_HOLD_AFTER_FRAMES_MS)
-                                                 : true;
+      const bool reply_ok = bal_since(now, bal_reset_reply_ms) >= BAL_FINAL_HOLD_AFTER_REPLY_MS;
+      const bool frames_ok = bal_gap_since_reset
+                                 ? (bal_frames_back_ms >= bal_reset_reply_ms &&
+                                    bal_since(now, bal_frames_back_ms) >= BAL_FINAL_HOLD_AFTER_FRAMES_MS)
+                                 : true;
       if (reply_ok && frames_ok && !bal_seq_running) {
         if (!bal_gap_since_reset) {
           bal_log("WARNING: no BMU silence (> %u ms) seen after the final reset; did it really reboot?",
@@ -860,7 +870,7 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
       } else if (!datalayer.system.status.inverter_allows_contactor_closing) {
         snprintf(bal_status, sizeof(bal_status), "waiting: the inverter doesn't allow contactor closing");
         bal_phase_since_ms = now;  // no timeout while we're blocked on the inverter
-      } else if (now - bal_phase_since_ms > BAL_CLOSE_TIMEOUT_MS) {
+      } else if (bal_since(now, bal_phase_since_ms) > BAL_CLOSE_TIMEOUT_MS) {
         bal_set_phase(BAL_FAILED, "contactors didn't close in time");
       } else {
         snprintf(bal_status, sizeof(bal_status), "waiting for close (HV %s)", bal_hv_state_name(bal_hv_state));
@@ -871,10 +881,10 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
       if (bal_balancing_flag) {
         char why[64];
         snprintf(why, sizeof(why), "0x293 balancing flag set %lu ms after closing",
-                 (unsigned long)(now - bal_closed_ms));
+                 (unsigned long)bal_since(now, bal_closed_ms));
         bal_set_phase(BAL_BALANCING, why);
-      } else if (now - bal_closed_ms > BAL_CONFIRM_TIMEOUT_MS) {
-        if (bal_recovery_attempts < BAL_MAX_RECOVERY_ATTEMPTS && now - bal_R_ms < BAL_RECOVERY_WINDOW_MS) {
+      } else if (bal_since(now, bal_closed_ms) > BAL_CONFIRM_TIMEOUT_MS) {
+        if (bal_recovery_attempts < BAL_MAX_RECOVERY_ATTEMPTS && bal_since(now, bal_R_ms) < BAL_RECOVERY_WINDOW_MS) {
           bal_recovery_attempts++;
           bal_set_phase(BAL_OPENING, "no balancing flag; recovery: open, reset and try again");
         } else {
@@ -950,7 +960,7 @@ String MgGen1Battery::bal_get_html() {
   s += buf;
   s += bal_status;
   s += " (for ";
-  bal_cu(s, bal_phase_since_ms ? now - bal_phase_since_ms : 0);
+  bal_cu(s, bal_phase_since_ms ? bal_since(now, bal_phase_since_ms) : 0);
   s += ")</p><p style='margin:4px 0;color:#aaa;font-size:90%'>";
   s += bal_phase_help(bal_phase);
   s += "</p>";
@@ -959,7 +969,7 @@ String MgGen1Battery::bal_get_html() {
 
   if (bal_started_ms != 0) {
     String v;
-    bal_cu(v, now - bal_started_ms);
+    bal_cu(v, bal_since(now, bal_started_ms));
     v += " ago; boots (resets) done: " + String(bal_boot_count) + ", T0 restarts: " + String(bal_restart_count) +
          ", recovery attempts: " + String(bal_recovery_attempts);
     bal_row(s, "Run started", v);
@@ -967,11 +977,11 @@ String MgGen1Battery::bal_get_html() {
 
   // Clock and rest
   if (bal_last_clock != 0) {
-    const uint32_t est = bal_last_clock + (uint32_t)((now - bal_last_clock_ms) / 1000);
+    const uint32_t est = bal_last_clock + (uint32_t)(bal_since(now, bal_last_clock_ms) / 1000);
     String v;
     snprintf(buf, sizeof(buf), "<span data-clk='%lu'></span> (estimated; last read ", (unsigned long)est);
     v += buf;
-    bal_cu(v, now - bal_last_clock_ms);
+    bal_cu(v, bal_since(now, bal_last_clock_ms));
     v += " ago)";
     bal_row(s, "BMU clock (0xB06D)", v);
   }
@@ -988,7 +998,7 @@ String MgGen1Battery::bal_get_html() {
       snprintf(buf, sizeof(buf), "%lu s at the final boot (needs &gt; 1800 s)", (unsigned long)(bal_R - bal_T0));
       bal_row(s, "Rest", String(buf));
     } else if (active && bal_last_clock != 0) {
-      const uint32_t est = bal_last_clock + (uint32_t)((now - bal_last_clock_ms) / 1000);
+      const uint32_t est = bal_last_clock + (uint32_t)(bal_since(now, bal_last_clock_ms) / 1000);
       const long rest = (long)est - (long)bal_T0;
       String v;
       snprintf(buf, sizeof(buf),
@@ -1012,17 +1022,17 @@ String MgGen1Battery::bal_get_html() {
     bal_format_clock(bal_R, clk, sizeof(clk));
     String v = clk;
     v += " (";
-    bal_cu(v, now - bal_R_ms);
+    bal_cu(v, bal_since(now, bal_R_ms));
     v += " ago)";
     bal_row(s, "Last reset R", v);
     if (bal_reset_reply_ms != 0) {
       String w;
-      bal_cu(w, now - bal_reset_reply_ms);
+      bal_cu(w, bal_since(now, bal_reset_reply_ms));
       w += " ago";
       if (bal_gap_since_reset) {
         snprintf(buf, sizeof(buf), "; BMU was silent for %lu ms, frames back ", (unsigned long)bal_last_gap_ms);
         w += buf;
-        bal_cu(w, now - bal_frames_back_ms);
+        bal_cu(w, bal_since(now, bal_frames_back_ms));
         w += " ago";
       } else {
         snprintf(buf, sizeof(buf), "; <span style='color:#ffd54f'>no BMU silence (&gt; %lu ms) seen yet</span>",
@@ -1080,7 +1090,7 @@ String MgGen1Battery::bal_get_html() {
     v += buf;
     if (bal_last_297_ms != 0) {
       v += "; seen ";
-      bal_cu(v, now - bal_last_297_ms);
+      bal_cu(v, bal_since(now, bal_last_297_ms));
       v += " ago";
     }
     bal_row(s, "0x297", v);
@@ -1092,7 +1102,7 @@ String MgGen1Battery::bal_get_html() {
              bal_balancing_flag ? "#69f0ae" : "#bbb", bal_balancing_flag, bal_293_raw[1], bal_293_raw[3],
              bal_293_raw[0] / 10, bal_293_raw[0] % 10);
     v += buf;
-    bal_cu(v, now - bal_flag_changed_ms);
+    bal_cu(v, bal_since(now, bal_flag_changed_ms));
     v += " ago";
     bal_row(s, "0x293", v);
   } else {
@@ -1100,12 +1110,12 @@ String MgGen1Battery::bal_get_html() {
   }
   if (bal_last_bmu_frame_ms != 0) {
     String v;
-    bal_cu(v, now - bal_last_bmu_frame_ms);
+    bal_cu(v, bal_since(now, bal_last_bmu_frame_ms));
     v += " ago";
     if (bal_last_gap_ms != 0) {
       snprintf(buf, sizeof(buf), "; last silence %lu ms, ended ", (unsigned long)bal_last_gap_ms);
       v += buf;
-      bal_cu(v, now - bal_frames_back_ms);
+      bal_cu(v, bal_since(now, bal_frames_back_ms));
       v += " ago";
     }
     bal_row(s, "Last BMU frame", v);
