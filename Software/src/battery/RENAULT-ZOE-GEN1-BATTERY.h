@@ -28,7 +28,6 @@ class RenaultZoeGen1Battery : public UdsCanBattery {
 
   String get_uds_info_html() override;
   const char* get_dtc_json_filename() override { return "renault_zoe_gen1_dtc.json"; }
-  bool get_dtc_standard_code_string() override { return false; }
   void read_DTC() override;
 
  protected:
