@@ -166,8 +166,8 @@ static void print_chars_or_hex(char* buf, const uint8_t* data, uint16_t length) 
 }
 
 String MgGen1Battery::get_uds_info_html() {
-  String ret = String();
-  ret.reserve(512);  //Pre-allocate some memory to avoid fragmentation
+  String ret = bal_get_html();
+  ret.reserve(ret.length() + 1024);  //Pre-allocate some memory to avoid fragmentation
 
   char buf[128];
 
@@ -335,6 +335,13 @@ void MgGen1Battery::update_values() {
     datalayer_battery->status.max_discharge_power_W = 0;
   }
 
+  if (bal_holds_power_zero()) {
+    // Balancing experiment: no power while the contactors are held open, and
+    // near-zero current while the BMU balances (it stops with current flowing).
+    datalayer_battery->status.max_charge_power_W = 0;
+    datalayer_battery->status.max_discharge_power_W = 0;
+  }
+
   if (datalayer.system.status.system_status == UPDATING) {
     logging.printf("[MG] rx: %d, tx: %d, cellvtime: %d, vtime: %d\n", rx_count, tx_count, cellVoltageValidTime,
                    voltageValidTime);
@@ -374,6 +381,21 @@ void MgGen1Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
 
   switch (rx_frame.ID) {
     case 0x173:
+    case 0x297:
+    case 0x293:
+    case 0x2A2:
+    case 0x3AC:
+      bal_track_bmu_frame(millis());
+      break;
+    default:
+      break;
+  }
+
+  switch (rx_frame.ID) {
+    case 0x293:
+      bal_handle_0x293(rx_frame);
+      break;
+    case 0x173:
       // Contains cell min/max voltages
       v = (rx_frame.data.u8[4] << 8) | rx_frame.data.u8[5];
       if (v > 0 && v < 0x2000) {
@@ -404,7 +426,19 @@ void MgGen1Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
         logging.printf("[MG] Battery status changed to %d (%d)\n", rx_frame.data.u8[1], rx_frame.data.u8[0]);
       }
 
-      if (datalayer.system.status.system_status == FAULT) {
+      bal_handle_0x297(rx_frame);
+
+      if (bal_holds_contactors_open()) {
+        // Balancing experiment is holding the contactors open (and must not
+        // trigger any extra resets of its own).
+        announce_contactor_state(false);
+      } else if (bal_phase_active() && batteryType == BATTERY_TYPE_MG_HS_PHEV &&
+                 (rx_frame.data.u8[1] == 0xf ||
+                  ((rx_frame.data.u8[0] == 0x02 || rx_frame.data.u8[0] == 0x06) && rx_frame.data.u8[1] == 0x01))) {
+        // Don't let the HS stuck/fault auto-reset interfere with the balancing
+        // experiment's own reset timing.
+        announce_contactor_state(false);
+      } else if (datalayer.system.status.system_status == FAULT) {
         // If in fault state, don't try resetting things yet as it'll turn the
         // BMS off and we'll lose CAN info
       } else if (!datalayer.system.status.inverter_allows_contactor_closing || batteryType == 0) {
@@ -724,6 +758,17 @@ void MgGen1Battery::on_uds_sequence_step(uint16_t state, uint8_t sid, const uint
       // Pause for a while (to avoid sending any more resets)
       pause_uds(MG_UDS_POST_RESET_PAUSE, UdsPriority::Sequence);
       break;
+    default:
+      if (state >= MG_STATE_BAL_START) {
+        bal_on_step(state, sid, data, len);
+      }
+      break;
+  }
+}
+
+void MgGen1Battery::on_uds_sequence_timeout(uint16_t state) {
+  if (state >= MG_STATE_BAL_START) {
+    bal_on_timeout(state);
   }
 }
 
@@ -732,6 +777,8 @@ void MgGen1Battery::transmit_can(unsigned long currentMillis) {
   if (++send_phase > 2) {
     send_phase = 0;
   }
+
+  balancing_tick(currentMillis);
 
   // Send 10ms CAN Message
   if (currentMillis - previousMillis10 >= INTERVAL_10_MS && send_phase == 0) {
@@ -749,7 +796,9 @@ void MgGen1Battery::transmit_can(unsigned long currentMillis) {
     // We've got the battery type
     const bool identified_battery = batteryType != 0;
     // Open contactors if fault
-    const bool must_open_contactors = datalayer.system.status.system_status == FAULT;
+    // (or if the balancing experiment is holding them open: 0x08A keeps going
+    // without a close request, as the BMU needs the vehicle frames)
+    const bool must_open_contactors = datalayer.system.status.system_status == FAULT || bal_holds_contactors_open();
     // Open contactors if inverter requests it, or we haven't identified the
     // battery yet, or we don't have a recent pack/cell voltage reading, or if
     // we're a secondary battery and haven't been given permission to close yet.

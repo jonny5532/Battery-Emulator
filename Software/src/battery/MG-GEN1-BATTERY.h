@@ -25,10 +25,141 @@ class MgGen1Battery : public UdsCanBattery {
   String get_uds_info_html() override;
   const char* get_dtc_json_filename() override { return "mg_dtc.json"; }
 
+  // EXPERIMENTAL balancing via the "reset loop" (see
+  // experiments/mg5/emu/docs/balancing_strategy.md). Start/Stop buttons appear
+  // on the advanced battery page.
+  bool supports_balancing_request() override { return true; }
+  void initiate_balancing() override;
+  void end_balancing() override;
+  bool is_balancing_active() override;
+
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
 
   void announce_contactor_state(bool state);
+
+  // ---- Balancing reset loop (MG-GEN1-BALANCING.cpp) ----
+
+  // Phases of the reset loop. Terminal phases (IDLE, STOPPED, FAILED, ERROR)
+  // release all holds so normal operation resumes.
+  enum BalPhase : uint8_t {
+    BAL_IDLE = 0,
+    BAL_OPENING,          // Holding contactors open, waiting for the BMU to report them open
+    BAL_HEADSTART_RESET,  // Doing the head-start reset (R0), T0 = R0 + 195 s
+    BAL_HEADSTART_WAIT,   // Head-start boot running, reset again at R0 + 700 s
+    BAL_LOOP_RESET,       // Doing a loop reset
+    BAL_LOOP_WAIT,        // Loop boot running, reset again before R + 110 s
+    BAL_FINAL_RESET,      // Doing the final reset (clock >= T0 + 1800 s)
+    BAL_FINAL_HOLD,       // Final boot: contactors held open while the BMU evaluates the cells
+    BAL_CLOSING,          // Hold released, waiting for the contactors to close
+    BAL_CONFIRMING,       // Closed, waiting for 0x293 byte 1 bit 0
+    BAL_BALANCING,        // 0x293 says balancing is enabled; power held at 0
+    BAL_STOPPED,          // Stopped by the user
+    BAL_FAILED,           // Closed but balancing never showed up
+    BAL_ERROR,            // Gave up (UDS failures, no contactor feedback, ...)
+  };
+  // What a reset sequence is for.
+  enum BalResetKind : uint8_t { BAL_KIND_HEADSTART, BAL_KIND_LOOP, BAL_KIND_FINAL };
+
+  void balancing_tick(unsigned long now);
+  void bal_set_phase(BalPhase phase, const char* why);
+  void bal_log(const char* fmt, ...);
+  bool bal_phase_active() const;
+  bool bal_holds_contactors_open() const;
+  bool bal_holds_power_zero() const;
+  void bal_begin_reset(BalResetKind kind);
+  void bal_on_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len);
+  void bal_on_timeout(uint16_t state);
+  void bal_step_failed(uint16_t state, const char* why);
+  void bal_after_clock_read(unsigned long now);
+  void bal_after_reset_reply(unsigned long now, bool confirmed_by_reply);
+  void bal_schedule_next_loop_reset();
+  void bal_track_bmu_frame(unsigned long now);
+  void bal_handle_0x293(const CAN_frame& rx_frame);
+  void bal_handle_0x297(const CAN_frame& rx_frame);
+  String bal_get_html();
+  void on_uds_sequence_timeout(uint16_t state) override;
+
+  // Requests from the web task, picked up by balancing_tick().
+  volatile bool bal_start_requested = false;
+  volatile bool bal_stop_requested = false;
+
+  BalPhase bal_phase = BAL_IDLE;
+  BalResetKind bal_reset_kind = BAL_KIND_HEADSTART;
+  unsigned long bal_phase_since_ms = 0;
+  unsigned long bal_started_ms = 0;
+  unsigned long bal_last_tick_ms = 0;
+  char bal_status[96] = "Not started";
+
+  // Clock values are BMU RTC seconds since 2000-01-01 (0 = unknown).
+  uint32_t bal_T0 = 0;          // The stored 0x9435 stamp is at or before this
+  uint32_t bal_R = 0;           // Clock read just before the last 11 01
+  unsigned long bal_R_ms = 0;   // millis() when that clock reply arrived
+  uint32_t bal_last_clock = 0;  // Most recent clock reading (any)
+  unsigned long bal_last_clock_ms = 0;
+  uint32_t bal_seq_clock = 0;  // Clock read within the current reset sequence
+  unsigned long bal_seq_clock_ms = 0;
+  unsigned long bal_next_reset_ms = 0;    // When the next reset is due (0 = none scheduled)
+  unsigned long bal_reset_sent_ms = 0;    // When 11 01 was sent
+  unsigned long bal_reset_reply_ms = 0;   // When 51 01 arrived (or the reset was inferred)
+  unsigned long bal_postboot_due_ms = 0;  // When to read clock/B064 in the new boot (0 = done)
+  unsigned long bal_retry_at_ms = 0;      // Back-off after a failed step
+  bool bal_seq_running = false;
+  unsigned long bal_seq_started_ms = 0;
+  bool bal_deadline_warned = false;
+  BalResetKind bal_boot_kind = BAL_KIND_HEADSTART;  // What the current boot was started as
+  uint8_t bal_consecutive_failures = 0;
+  uint16_t bal_boot_count = 0;     // Resets done in this run
+  uint16_t bal_restart_count = 0;  // Times T0 had to be moved (late reset, clock jump)
+  uint8_t bal_recovery_attempts = 0;
+  uint32_t bal_b064_postboot = 0;  // 0xB064 running time read early in the current boot
+  uint32_t bal_b064_prereset = 0;  // 0xB064 read just before the last reset
+  uint32_t bal_postboot_clock = 0;
+
+  // BMU frame liveness, to see the silence after each reset.
+  unsigned long bal_last_bmu_frame_ms = 0;
+  unsigned long bal_frames_back_ms = 0;  // When frames reappeared after a gap
+  uint32_t bal_last_gap_ms = 0;          // Length of that gap
+  bool bal_gap_since_reset = false;      // A gap was seen since the last 11 01
+
+  // Decoded BMU status (0x297 / 0x293), for the diagnostics and the state machine.
+  uint8_t bal_hv_state = 0xFF;          // 0x297 byte 1 bits 0-4
+  uint8_t bal_contactor_status = 0xFF;  // 0x297 byte 6 bits 5-6
+  uint8_t bal_fault_level = 0xFF;       // 0x297 byte 0 bits 1-3
+  uint8_t bal_warning = 0xFF;           // 0x297 byte 2 bits 4-7
+  bool bal_hvil_ok = false;             // 0x297 byte 6 bit 7
+  unsigned long bal_last_297_ms = 0;
+  uint8_t bal_293_raw[8] = {0};
+  bool bal_293_seen = false;
+  bool bal_balancing_flag = false;  // 0x293 byte 1 bit 0
+  unsigned long bal_flag_changed_ms = 0;
+  unsigned long bal_closed_ms = 0;  // When HV state 3 was first seen in this attempt
+  unsigned long bal_open_ok_since_ms = 0;
+
+  // History of the boots in this run.
+  struct BalBoot {
+    uint16_t n;
+    uint8_t kind;
+    uint32_t R;          // Clock just before 11 01
+    uint32_t b064_pre;   // 0xB064 before the reset
+    uint32_t b064_post;  // 0xB064 early in the new boot
+    uint32_t gap_ms;     // BMU silence after the reset
+    uint32_t lived_ms;   // How long the previous boot ran (R_ms - previous R_ms)
+  };
+  static const uint8_t BAL_BOOT_HISTORY = 10;
+  BalBoot bal_boots[BAL_BOOT_HISTORY] = {};
+  uint8_t bal_boot_head = 0;  // Next slot to write
+
+  // Ring of recent log lines, newest last.
+  static const uint8_t BAL_LOG_LINES = 30;
+  static const uint8_t BAL_LOG_LEN = 100;
+  struct BalLogLine {
+    unsigned long ms;
+    char text[BAL_LOG_LEN];
+  };
+  BalLogLine bal_log_lines[BAL_LOG_LINES] = {};
+  uint8_t bal_log_head = 0;
+  uint8_t bal_log_count = 0;
 
   static const uint16_t MAX_CELL_VOLTAGE_NMC_MV =
       4250;  // Trip: battery is put into emergency stop if one cell goes over this value
@@ -125,6 +256,16 @@ class MgGen1Battery : public UdsCanBattery {
     MG_STATE_RESET_START = 0x01,
     MG_STATE_RESET_DIAG,  // 0x10 0x03 (extended session)
     MG_STATE_RESET_SEND,  // 0x11 0x01 (ECU reset)
+
+    // Balancing reset loop
+    MG_STATE_BAL_START = 0x10,
+    MG_STATE_BAL_DIAG,       // 0x10 0x03
+    MG_STATE_BAL_PRE_B064,   // 0x22 B0 64 (running time, before the reset)
+    MG_STATE_BAL_PRE_CLOCK,  // 0x22 B0 6D (RTC, R) - read last, just before the reset
+    MG_STATE_BAL_RESET,      // 0x11 0x01
+    MG_STATE_BAL_POST_START,
+    MG_STATE_BAL_POST_CLOCK,  // 0x22 B0 6D early in the new boot
+    MG_STATE_BAL_POST_B064,   // 0x22 B0 64 early in the new boot
   };
   // CAN reception goes to pieces during OTA, so have long enough timeouts to
   // allow for that.
