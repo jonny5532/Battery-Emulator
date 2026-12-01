@@ -172,9 +172,13 @@ void RenaultZoeGen1Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       LB_COV = (rx_frame.data.u8[1] & 0xC0) >> 6;
       LB_Regen_allowed_W = rx_frame.data.u8[2] * 500;
       LB_Discharge_allowed_W = rx_frame.data.u8[3] * 500;
-      LB_Cell_minimum_temperature = (rx_frame.data.u8[4] - 40);
+      if (rx_frame.data.u8[4] != TEMPERATURE_INVALID) {  // 0x7F = not valid, keep the last good value
+        LB_Cell_minimum_temperature = (rx_frame.data.u8[4] - 40);
+      }
       LB_SOH = rx_frame.data.u8[5];
-      LB_Cell_maximum_temperature = (rx_frame.data.u8[7] - 40);
+      if (rx_frame.data.u8[7] != TEMPERATURE_INVALID) {
+        LB_Cell_maximum_temperature = (rx_frame.data.u8[7] - 40);
+      }
       break;
     case 0x425:  //100ms Cellvoltages and kWh remaining - Confirmed sent by: Fluence ZE40 & Zoe Gen1
       LB_Severity3_flag = (rx_frame.data.u8[2] >> 2) & 0x03;
