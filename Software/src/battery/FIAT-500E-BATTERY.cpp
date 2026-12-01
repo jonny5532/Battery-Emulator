@@ -7,28 +7,15 @@
 
 #ifndef SMALL_FLASH_DEVICE
 
-/* Fiat 500e (2020+, FCA "500BEV", 42 kWh) battery pack, BPCM on the vehicle CAN bus.
+/* Fiat 500e (2020+, FCA "500BEV", 200/400km) battery pack.
 
-Hardware the pack needs besides CAN (see README "Resolving DTCs with in-vehicle inputs"):
-  - 12 V supply and the wake input (KL15 / ignition line on the BPCM connector).
-  - HVIL loop: the BPCM drives its own ~88 Hz PWM out and reads it back on two inputs, so the loop just
-    has to be closed through the HV connectors (open loop -> P0A0C / P1AE3, no close).
-  - The hardwired EVCU contactor command (HVBS pin 5, 3.5 ms PWM, 70 % close / 30 % open) is NOT
-    needed to close; leaving it open only sets U1486.
+Required:
+ - 12V supply and KL15/ignition wake input
+ - HVIL loop (PWM signal out and back in)
 
-Vehicle side (sent here every 20 ms): 0x0B4, 0x108, 0x1D8, each with a 4-bit counter in the high
-nibble of the byte before the CRC and a CRC-8 SAE J1850 (poly 0x1D, init 0xFF, xorout 0xFF) over the
-bytes before it. Missing 0x1D8 -> U0293; missing 0x0B4 -> U0293 family, and no contactor operation.
-  - 0x0B4 byte 2 bits 7:5 = power mode. 3 (run) is required for the close; 1 (accessory) never closes,
-    2 (OFF) makes the BPCM run its key-off check and go to sleep (it stops talking), so it is never sent.
-  - 0x1D8 byte 4 bits 7:5 (COM signal 0xFC) = contactor request: 1 = precharge and close, 0 = normal
-    open (BPCM keeps running), 2 = emergency open (sets fault mode 110).
-  Close sequence: precharge contactor, negative, positive, precharge off; ~0.3 s from request to
-  closed when the HV bus precharges normally (P0C78 "precharge time too long" otherwise).
-
-UDS: requests 0x7E7, responses 0x7EF (11-bit). All reads below work in the default session.
-Clearing DTCs (14 FF FF FF) is refused with NRC 0x22 while the contactors are requested, so clear
-them with the contactors open.
+Optional:
+  - The hardwired EVCU contactor command (HVBS pin 5, 3.5 ms PWM, 70 % close /
+    30 % open) which sets U1486 if missing.
 
 BPCM broadcast frames (can0): 0x0E0 0x107 0x150 0x151 0x1D0 0x220 0x2C3 0x2C4 0x2C6 0x305 0x306
 0x307 0x312 0x352 0x353 0x354 0x356 0x3E8 0x3EA 0x3EB 0x3EC 0x3ED 0x63F. Decoded so far:
@@ -48,15 +35,13 @@ BPCM broadcast frames (can0): 0x0E0 0x107 0x150 0x151 0x1D0 0x220 0x2C3 0x2C4 0x
     short-term / mid / continuous = bytes 5 / 1 / 4, discharge = bytes 3 / 2 / 6. Ramped by the
     BPCM after start-up; all 0 while it isn't ready (byte 7 = 7E/7F then).
   - 0x2C3 (1 s): bytes 2-3 / 4-5 / 6-7 = min / max / average cell SOC expressed as the matching
-    open-circuit voltage, mV - 1500 (0 % = 3206 mV, 100 % = 4212 mV, OCV table at 0xA00EFFB0).
+    open-circuit voltage, mV - 1500 (0 % = 3206 mV, 100 % = 4212 mV).
   - 0x306 (100 ms): SOC, the same value as DID A010 bytes 0 and 2-5. Bytes 4 and 5 = SOC at
     100/255 %/bit (0xFF = 100 %); bytes 6-7 & 0x0FFF = the same at 100/4080 %/bit, bit 15 = flag
     (set in the first frame, 0x8800, and while the BPCM has some faults). It holds its value while
     the BPCM has a current-sensor plausibility fault.
   - 0x307 (100 ms): bytes 0-1 = coolant inlet/outlet, bytes 4 / 5 / 6 = min / max / average module
     temperature, deg C + 40; FF = invalid. (0x1D0 byte 0 also carries the max.)
-  So everything the datalayer needs comes from broadcasts; UDS is only used for the per-cell
-  voltages and the status-page diagnostics.
 
 Balancing is decided by the BPCM itself (cells >= 2 % SOC and >= 5 mV above the lowest cell for
 225 s of a 300 s window; odd/even cells alternate every 3 s). It is reported by 0x2C4 byte 7
@@ -75,8 +60,7 @@ is a second, less often updated history of the same kind; A334 / A335 hold one v
 per A330 entry.
 
 Pack variant: the pack exists as 108s1p (60 Ah, 23.8 kWh) and 96s2p (120 Ah, 42 kWh), with the same
-CAN interface. DID A029 bytes 3-4 hold the calibrated nominal capacity (0.1 Ah; patching the
-calibration constant 0x80018F58 changes it). Until it has been read the integration reports the 
+CAN interface. DID A029 bytes 3-4 hold the calibrated nominal capacity (0.1 Ah). Until it has been read the integration reports the 
 widest voltage range of the two variants and zero charge/discharge power.
 */
 
@@ -165,14 +149,6 @@ void Fiat500eBattery::update_values() {
   if (bc_cell_min_mV > 0 && bc_cell_min_mV < 5000) {
     datalayer_battery->status.cell_min_voltage_mV = bc_cell_min_mV;
   }
-
-  if (contactor_enable_read && contactor_enable != 0xFF) {
-    // The pack has its contactors disabled (service disable, stored when it was removed from a
-    // vehicle); it will never close until DID A004 is written, see request_enable_contactors().
-    set_event(EVENT_BATTERY_CAUTION, 0xA004, battery_index);
-  } else {
-    clear_event(EVENT_BATTERY_CAUTION, battery_index);
-  }
 }
 
 template <typename T>
@@ -185,19 +161,20 @@ String Fiat500eBattery::get_uds_info_html() {
   String content;
   content.reserve(1600);
   // clang-format off
-  content << "<h4>SOC (0x306): ";
+  // Raw BPCM SOC (0x306): the source value before the low-voltage guard, which force-zeroes the
+  // reported real_soc. Voltage/current/cell min+max/temp min+max are already on the status cards, so
+  // only the values those cards don't carry (cell + temp averages) are repeated here.
+  content << "<h4>BPCM SOC (0x306): ";
   if (bc_soc_read) content << bc_soc_raw * 100.0 / 4080 << " %</h4>";
   else             content << "not received yet</h4>";
-  content << "<h4>Current: "           << bc_current_dA / 10.0 << " A (+ = charge)</h4>"
-             "<h4>Pack voltage: "        << bc_pack_voltage_dV / 10.0 << " V</h4>"
-             "<h4>Cell avg / max / min: " << bc_cell_avg_mV << " / " << bc_cell_max_mV << " / " << bc_cell_min_mV << " mV</h4>";
+  content << "<h4>Cell average: " << bc_cell_avg_mV << " mV</h4>";
   content << "<h4>Charge current limits: ";
   for (int i = 0; i < 3; i++) content << (i ? " / " : "") << (int)(bc_charge_limit_raw[i] / 0.6);
   content << " A</h4><h4>Discharge current limits: ";
   for (int i = 0; i < 3; i++) content << (i ? " / " : "") << (int)(bc_discharge_limit_raw[i] / 0.6);
   content << " A (short-term / mid / continuous)</h4>";
-  content << "<h4>Temperature min / max / avg: ";
-  if (bc_temps_valid) content << bc_temp_min_C << " / " << bc_temp_max_C << " / " << bc_temp_avg_C << " &deg;C";
+  content << "<h4>Temperature average: ";
+  if (bc_temps_valid) content << bc_temp_avg_C << " &deg;C";
   else                content << "not valid yet";
   content << "</h4>";
   content << "<h4>Pack variant (A029): ";

@@ -5,10 +5,6 @@
 
 #ifndef SMALL_FLASH_DEVICE
 
-// Fiat 500e (2020+, "500BEV", 42 kWh) battery pack with its internal BPCM (TC275, 108s NMC).
-// The BPCM switches the pack's own main contactors; this integration plays the vehicle side of
-// the EVCU <-> BPCM interface on the vehicle CAN bus (500 kbit/s) and reads values over UDS.
-// See FIAT-500E-BATTERY.cpp for the protocol, how it was derived and the hardware requirements.
 class Fiat500eBattery : public UdsCanBattery {
  public:
   // Use this constructor for the second battery.
@@ -26,19 +22,14 @@ class Fiat500eBattery : public UdsCanBattery {
   virtual void handle_incoming_can_frame(CAN_frame rx_frame);
   virtual void update_values();
   virtual void transmit_can(unsigned long currentMillis);
-  static constexpr const char* Name = "Fiat 500e 2020+ 42kWh";
+  static constexpr const char* Name = "Fiat 500e 2020+ 200/400km";
 
   String get_uds_info_html() override;
 
-  // Writes DID 0xA004 "Enable HV Battery Contactors" = 0xFF (extended session, no security
-  // access). This is the service step run after a pack replacement. A pack removed from a vehicle
-  // stores 0x00 there and will then never close its contactors. This runs automatically, once per
-  // boot, the first time A004 is read as anything other than 0xFF. Calling this starts it again.
+  // Sets the A004 'Enable HV Battery Contactors' register (disabling service mode)
   void request_enable_contactors();
 
-  // Clearing DTCs on the BPCM needs two manufacturer routines run first, in an extended session:
-  //   10 03  ->  31 01 0311 01  ->  31 01 0312 01  ->  14 FF FF FF  ->  10 01
-  // This overrides the base one-step clear (14 FF FF FF) with that sequence.
+  // Clear DTCs and iso/crash flags
   void reset_DTC() override;
 
  protected:
@@ -54,8 +45,7 @@ class Fiat500eBattery : public UdsCanBattery {
     STATE_ENABLE_WRITE,        // 2E A0 04 FF
     STATE_ENABLE_DEFAULT,      // 10 01, back to the default session
 
-    // Custom clear-DTC sequence (reset_DTC()). Kept contiguous and in send order so the negative-
-    // response handling in on_uds_sequence_step() can range-check them.
+    // Custom clear flags/DTC sequence
     STATE_CLEAR_SESSION,       // 10 03, extended session (the routines need it)
     STATE_CLEAR_ROUTINE_0311,  // 31 01 0311 01
     STATE_CLEAR_ROUTINE_0312,  // 31 01 0312 01
@@ -63,15 +53,11 @@ class Fiat500eBattery : public UdsCanBattery {
     STATE_CLEAR_DEFAULT,       // 10 01, back to the default session
   };
 
-  // Timeout for the 14 FF FF FF step of reset_DTC(), in 100 ms ticks (clearing can be slow; matches
-  // the base class's clear timeout).
   static const uint16_t CLEAR_DTC_TIMEOUT_TICKS = 25;
 
   void set_variant(uint8_t cells, uint32_t capacity_Wh);  // from DID A029
 
-  // The automatic A004 write runs once per boot (see request_enable_contactors()). Its outcome is
-  // not tracked on the status page: the "Contactors" line shows the last read A004 value, and the
-  // write's accept/reject/timeout detail goes to the serial log.
+  // Track whether we've already tried request_enable_contactors()
   bool enable_write_attempted = false;
 
   static uint8_t crc8_j1850(const uint8_t* data, uint8_t len);  // poly 0x1D, init 0xFF, xorout 0xFF
@@ -79,22 +65,19 @@ class Fiat500eBattery : public UdsCanBattery {
 
   // Two pack variants, told apart by the calibrated nominal capacity in DID A029:
   //   60.0 Ah  -> 108s1p (23.8 kWh)      120.0 Ah -> 96s2p (42 kWh)
-  // Until A029 has been read: the widest voltage range of the two and no current allowed.
+  // Until we've identified the pack, use widest possible voltage limits.
+
   static const int MAX_CELLS = 108;
   static const int MAX_CELL_VOLTAGE_MV = 4250;  // BPCM cell limits (DID A026)
   static const int MIN_CELL_VOLTAGE_MV = 2800;
   static const int MAX_PACK_VOLTAGE_WIDE_DV = 4590;  // 108 x 4.25 V
   static const int MIN_PACK_VOLTAGE_WIDE_DV = 2688;  // 96 x 2.80 V
   static const int MAX_CELL_DEVIATION_MV = 150;
-  // Low-voltage guard (see update_values()): 0 % OCV is ~3.21 V; the BPCM ignores rest voltages below
-  // ~3.20 V when estimating its SOC.
+  // Prevent discharge below a certain voltage (avoids issues due to SoC drift)
   static const uint16_t LOW_CELL_GUARD_MV = 3200;
   static const uint16_t LOW_CELL_RELEASE_MV = 3300;
-  static const uint8_t LOW_CELL_GUARD_UPDATES = 10;  // consecutive update_values() calls (~1 s each)
+  static const uint8_t LOW_CELL_GUARD_UPDATES = 10;  // 10 seconds
 
-  // UDS DIDs (ReadDataByIdentifier, default session; requests on 0x7E7, responses on 0x7EF). Only
-  // values that are not in the broadcast frames are read this way; SOC, current, pack voltage, cell
-  // min/max, current limits and temperatures come from 0x306 / 0x150 / 0x220 / 0x305 / 0x307.
   static const uint16_t DID_CONTACTOR_ENABLE = 0xA004;  // 0xFF = enabled, 0x00 = disabled (spare pack)
   static const uint16_t DID_BALANCING = 0xA070;         // 29 bytes; [26] = number of cells with a balance request
   static const uint16_t DID_NOMINAL_CAPACITY = 0xA029;  // [3..4] and [5..6] = calibrated nominal capacity,
@@ -145,11 +128,6 @@ class Fiat500eBattery : public UdsCanBattery {
   uint8_t e2e_counter = 0;
   unsigned long previousMillis20 = 0;
 
-  // Vehicle (EVCU) frames the BPCM requires. All three carry a 4-bit rolling counter in the high
-  // nibble of the byte before the CRC and a CRC-8 SAE J1850 over the preceding bytes.
-  //  0x0B4 (DLC 7): byte 1 bit 2 = HV request, byte 2 bits 7:5 = power mode (3 = run).
-  //  0x108: no content needed (zeros).
-  //  0x1D8: byte 4 bits 7:5 = contactor request: 1 = close, 0 = open, 2 = emergency open.
   CAN_frame F5_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x00, 0x04, 0x60, 0, 0, 0, 0}};
   CAN_frame F5_108 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x108, .data = {0, 0, 0, 0, 0, 0, 0, 0}};
   CAN_frame F5_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0, 0, 0, 0, 0x00, 0, 0, 0}};
