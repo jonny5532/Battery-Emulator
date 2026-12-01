@@ -1,6 +1,7 @@
 #ifndef RENAULT_ZOE_GEN1_BATTERY_H
 #define RENAULT_ZOE_GEN1_BATTERY_H
 
+#include <atomic>
 #include "../datalayer/datalayer.h"
 #include "UdsCanBattery.h"
 
@@ -29,7 +30,23 @@ class RenaultZoeGen1Battery : public UdsCanBattery {
   String get_uds_info_html() override;
   const char* get_dtc_json_filename() override { return "renault_zoe_gen1_dtc.json"; }
   bool get_dtc_standard_code_string() override { return false; }
-  void read_DTC() override;
+  void reset_DTC() override;
+
+  // Balancing (pre-balancing sleep). The LBC decides which cells to bleed only once per wake-up
+  // (about 2 s after it boots) or when a charge ends. Starting balancing stops every frame we send
+  // (vehicle frames and diagnostics), so the LBC powers itself down after about 2 s of silence and
+  // the cells rest. When the time is up, frames resume, the LBC cold-boots and makes a fresh
+  // balancing decision. While asleep, charge/discharge power is reported as 0 and the battery is
+  // kept "alive" so the deliberate silence doesn't raise a missing-battery event.
+  // Safe to call from another task (e.g. the web server).
+  bool supports_balancing() override { return true; }
+  bool is_balancing_active() override { return sleep_active; }
+  void initiate_balancing() override { initiate_balancing(DEFAULT_BALANCING_SLEEP_S); }
+  void initiate_balancing(uint32_t sleep_seconds);
+  void end_balancing() override;  // wake up now
+
+  static const uint32_t DEFAULT_BALANCING_SLEEP_S = 60;
+  static const uint32_t MIN_BALANCING_SLEEP_S = 10;  // LBC needs ~2 s of silence to power down
 
  protected:
   // Called by the UDS superclass for every successful PID response. `data`
@@ -39,6 +56,14 @@ class RenaultZoeGen1Battery : public UdsCanBattery {
   void on_uds_sequence_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len) override;
 
  private:
+  enum ZoeUdsState : uint16_t {
+    // DTC clear sequence (normal + protected), followed by a DTC re-read
+    ZOE_STATE_CLEAR_START = 0x01,
+    ZOE_STATE_CLEAR_SESSION,    // 0x10 0xC0 (diagnostic session)
+    ZOE_STATE_CLEAR_NORMAL,     // 0x14 FF FF FF (ClearDiagnosticInformation)
+    ZOE_STATE_CLEAR_PROTECTED,  // 0x31 05 00 (KWP2000 StartRoutineByLocalIdentifier 0x05)
+  };
+
   DATALAYER_BATTERY_TYPE* datalayer_battery;
 
   // If not null, this battery decides when the contactor can be closed and writes the value here.
@@ -55,6 +80,10 @@ class RenaultZoeGen1Battery : public UdsCanBattery {
   static const int GROUP2_CELLVOLTAGES_2_POLL = 0x42;  // Cells 63-96
   static const int GROUP3_METRICS = 0x61;              // Mileage + alltime energy
   static const int GROUP6_BALANCING = 0x07;            // Balancing status bits
+  static const int GROUP4_MODULE_TEMPS = 0x04;         // Per-module temperatures
+
+  static const uint8_t NUMBER_OF_MODULES = 12;
+  static const int16_t MODULE_TEMP_UNKNOWN = INT16_MIN;  // Not yet read, or sensor byte 0xFF
 
   unsigned long previousMillis100 = 0;  // will store last time a 100ms CAN Message was sent
   unsigned long previousMillis1000_69f = 0;
@@ -120,6 +149,61 @@ class RenaultZoeGen1Battery : public UdsCanBattery {
   uint32_t calculated_total_pack_voltage_mV = 0;
   uint16_t battery_mileage_in_km = 0;
   uint16_t kWh_from_beginning_of_battery_life = 0;
+  int16_t module_temperature_C[NUMBER_OF_MODULES] = {MODULE_TEMP_UNKNOWN, MODULE_TEMP_UNKNOWN, MODULE_TEMP_UNKNOWN,
+                                                     MODULE_TEMP_UNKNOWN, MODULE_TEMP_UNKNOWN, MODULE_TEMP_UNKNOWN,
+                                                     MODULE_TEMP_UNKNOWN, MODULE_TEMP_UNKNOWN, MODULE_TEMP_UNKNOWN,
+                                                     MODULE_TEMP_UNKNOWN, MODULE_TEMP_UNKNOWN, MODULE_TEMP_UNKNOWN};
+
+  // ---- Balancing ----
+  // Fault-severity flags broadcast by the LBC (2-bit fields: 1 = no, 2 = yes, else not valid).
+  // Balancing is only allowed while the LBC's severity is 0. Decoded from firmware 293A0124.8RL.
+  static const uint8_t FLAG_NO = 1;
+  static const uint8_t FLAG_YES = 2;
+  uint8_t LB_Severity1_flag = 0;  // 0x155 byte 3 bits 3:2
+  uint8_t LB_Severity2_flag = 0;  // 0x155 byte 3 bits 5:4
+  uint8_t LB_Severity3_flag = 0;  // 0x425 byte 2 bits 3:2
+
+  // Balancing decision constants (LBC firmware, decision routine at 0xA7974).
+  static const uint16_t BALANCING_MIN_PACK_SOC_PCT = 40;  // below this, no new decision is made
+  static const uint8_t BALANCING_DEAD_BAND_PCT = 2;       // cell SOC above the lowest cell's SOC
+  static const uint16_t OCV_TABLE_MV[100];                // 1 % SOC steps, 0 % .. 99 %
+  static float cell_soc_pct(uint16_t cell_mV);
+
+  uint8_t balancing_cells_active = 0;                   // cells set in the 21 07 bitmap
+  unsigned long balancing_read_millis = 0;              // when 21 07 was last read (0 = never)
+  unsigned long last_lbc_frame_millis = 0;              // last 0x155 received
+  unsigned long lbc_wake_millis = 0;                    // first 0x155 after a silence (0 = not seen yet)
+  bool lbc_wake_seen = false;                           // true once a real wake-up (not just our start) was seen
+  static const unsigned long LBC_SILENCE_MS = 1500;     // a 0x155 gap this long means the LBC rebooted
+  static const unsigned long DECISION_DELAY_MS = 3000;  // the LBC decides ~2.1 s after it wakes
+
+  // Pre-balancing sleep state. Requests come from the web task; transmit_can() acts on them.
+  std::atomic<uint32_t> sleep_request_s{0};
+  std::atomic<bool> sleep_cancel_request{false};
+  volatile bool sleep_active = false;
+  unsigned long sleep_start_millis = 0;
+  unsigned long sleep_end_millis = 0;
+  unsigned long sleep_woke_millis = 0;  // when the last sleep ended (0 = never slept)
+  void update_balancing_sleep(unsigned long currentMillis);
+
+  // Outcome of the last sleep. A sleep only works if the LBC really loses power: its firmware
+  // releases its supply latch and then spins with interrupts off, so if something else keeps it
+  // powered it stays silent until its 12 V is cycled.
+  enum SleepResult : uint8_t {
+    SLEEP_RESULT_NONE = 0,      // no sleep yet
+    SLEEP_RESULT_ASLEEP,        // sleep in progress
+    SLEEP_RESULT_STAYED_AWAKE,  // the LBC kept transmitting all through the sleep
+    SLEEP_RESULT_WAITING,       // sleep over, waiting for the LBC to restart
+    SLEEP_RESULT_NO_RESTART,    // the LBC went silent and has not come back: hung
+    SLEEP_RESULT_RESTARTED,     // the LBC cold-booted after the sleep
+    SLEEP_RESULT_WOKEN_EARLY,   // it powered down, but other bus traffic restarted it mid-sleep
+  };
+  SleepResult sleep_result = SLEEP_RESULT_NONE;
+  bool sleep_lbc_went_silent = false;         // LBC silent for LBC_SILENCE_MS during the sleep
+  unsigned long sleep_lbc_silent_millis = 0;  // when the LBC went silent
+  unsigned long sleep_restart_millis = 0;     // when the LBC restarted after the sleep
+  static const unsigned long LBC_RESTART_TIMEOUT_MS = 5000;
+  void append_balancing_html(String& content);
 };
 
 #endif
