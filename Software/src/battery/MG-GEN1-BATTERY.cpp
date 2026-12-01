@@ -422,52 +422,75 @@ void MgGen1Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       // 15 = fault (eg isolation, or waiting-too-long-before-closing-contactors)
       // 0/8 = checking
 
-      if (rx_frame.data.u8[1] != previousState) {
-        logging.printf("[MG] Battery status changed to %d (%d)\n", rx_frame.data.u8[1], rx_frame.data.u8[0]);
-      }
-
-      bal_handle_0x297(rx_frame);
-
-      if (bal_holds_contactors_open()) {
-        // Balancing experiment is holding the contactors open (and must not
-        // trigger any extra resets of its own).
-        announce_contactor_state(false);
-      } else if (bal_phase_active() && batteryType == BATTERY_TYPE_MG_HS_PHEV &&
-                 (rx_frame.data.u8[1] == 0xf ||
-                  ((rx_frame.data.u8[0] == 0x02 || rx_frame.data.u8[0] == 0x06) && rx_frame.data.u8[1] == 0x01))) {
-        // Don't let the HS stuck/fault auto-reset interfere with the balancing
-        // experiment's own reset timing.
-        announce_contactor_state(false);
-      } else if (datalayer.system.status.system_status == FAULT) {
-        // If in fault state, don't try resetting things yet as it'll turn the
-        // BMS off and we'll lose CAN info
-      } else if (!datalayer.system.status.inverter_allows_contactor_closing || batteryType == 0) {
-        // We haven't requested contactor closing, so we don't care what state
-        // the BMS is in.
-        announce_contactor_state(false);
-      } else if ((rx_frame.data.u8[0] == 0x02 || rx_frame.data.u8[0] == 0x06) && rx_frame.data.u8[1] == 0x01) {
-        // A weird 'stuck' state where the battery won't reconnect
-        announce_contactor_state(false);
-        if (batteryType == BATTERY_TYPE_MG_HS_PHEV) {
-          if (!uds_is_busy()) {
-            reset_BMS();
-            logging.printf("[MG] Stuck, resetting.\n");
-          }
+      {
+        // Byte 1 bits 0-4 = HV state: 0 checking, 1 open, 2 precharge, 3 closed, F fault. Bits 5-7
+        // carry other signals. Byte 0 bits 1-3 = fault level (full frame only, see is_297_cut_down).
+        const uint8_t hvState = rx_frame.data.u8[1] & 0x1F;
+        if (!is_297_cut_down(rx_frame)) {
+          last297Byte0 = rx_frame.data.u8[0];
         }
-      } else if (rx_frame.data.u8[1] == 0xf) {
-        // A fault state (likely isolation failure)
-        announce_contactor_state(false);
-        if (batteryType == BATTERY_TYPE_MG_HS_PHEV) {
-          if (!uds_is_busy()) {
-            reset_BMS();
-            logging.printf("[MG] Fault, resetting.\n");
-          }
-        }
-      } else {
-        announce_contactor_state(true);
-      }
+        const uint8_t b0 = last297Byte0;
+        // Open, with fault level 1 (0x02) or 3 (0x06). Fault level 1 is also normal for a moment
+        // when closing (e.g. a stored P1F99), so only treat it as stuck if it persists.
+        const bool stuckState = (b0 == 0x02 || b0 == 0x06) && hvState == 0x01;
+        static constexpr unsigned long STUCK_RESET_AFTER_MS = 5000;
 
-      previousState = rx_frame.data.u8[1];
+        if (hvState != previousState) {
+          logging.printf("[MG] Battery status changed to %d (%d)\n", hvState, b0);
+        }
+
+        bal_handle_0x297(rx_frame);
+
+        const bool closeRequested = datalayer.system.status.system_status != FAULT &&
+                                    datalayer.system.status.inverter_allows_contactor_closing && batteryType != 0 &&
+                                    !bal_holds_contactors_open();
+        if (!(closeRequested && stuckState)) {
+          stuckSinceMs = 0;
+        } else if (stuckSinceMs == 0) {
+          stuckSinceMs = millis() ? millis() : 1;
+        }
+        const bool stuckLongEnough = stuckSinceMs != 0 && millis() - stuckSinceMs >= STUCK_RESET_AFTER_MS;
+
+        if (bal_holds_contactors_open()) {
+          // Balancing experiment is holding the contactors open (and must not
+          // trigger any extra resets of its own).
+          announce_contactor_state(false);
+        } else if (bal_phase_active() && batteryType == BATTERY_TYPE_MG_HS_PHEV && (hvState == 0xf || stuckState)) {
+          // Don't let the HS stuck/fault auto-reset interfere with the balancing
+          // experiment's own reset timing.
+          announce_contactor_state(false);
+        } else if (datalayer.system.status.system_status == FAULT) {
+          // If in fault state, don't try resetting things yet as it'll turn the
+          // BMS off and we'll lose CAN info
+        } else if (!datalayer.system.status.inverter_allows_contactor_closing || batteryType == 0) {
+          // We haven't requested contactor closing, so we don't care what state
+          // the BMS is in.
+          announce_contactor_state(false);
+        } else if (stuckState) {
+          // Possibly the weird 'stuck' state where the battery won't reconnect
+          announce_contactor_state(false);
+          if (batteryType == BATTERY_TYPE_MG_HS_PHEV && stuckLongEnough) {
+            if (!uds_is_busy()) {
+              reset_BMS();
+              stuckSinceMs = 0;
+              logging.printf("[MG] Stuck, resetting.\n");
+            }
+          }
+        } else if (hvState == 0xf) {
+          // A fault state (likely isolation failure)
+          announce_contactor_state(false);
+          if (batteryType == BATTERY_TYPE_MG_HS_PHEV) {
+            if (!uds_is_busy()) {
+              reset_BMS();
+              logging.printf("[MG] Fault, resetting.\n");
+            }
+          }
+        } else {
+          announce_contactor_state(true);
+        }
+
+        previousState = hvState;
+      }
 
       break;
     case 0x2A2:

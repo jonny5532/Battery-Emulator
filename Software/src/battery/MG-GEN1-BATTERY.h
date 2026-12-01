@@ -45,8 +45,8 @@ class MgGen1Battery : public UdsCanBattery {
   enum BalPhase : uint8_t {
     BAL_IDLE = 0,
     BAL_OPENING,          // Holding contactors open, waiting for the BMU to report them open
-    BAL_HEADSTART_RESET,  // Doing the head-start reset (R0), T0 = R0 + 195 s
-    BAL_HEADSTART_WAIT,   // Head-start boot running, reset again at R0 + 700 s
+    BAL_HEADSTART_RESET,  // Doing the first reset (R0), T0 = R0 + 5 s
+    BAL_HEADSTART_WAIT,   // First boot running, reset again at R0 + 100 s
     BAL_LOOP_RESET,       // Doing a loop reset
     BAL_LOOP_WAIT,        // Loop boot running, reset again before R + 110 s
     BAL_FINAL_RESET,      // Doing the final reset (clock >= T0 + 1800 s)
@@ -92,7 +92,7 @@ class MgGen1Battery : public UdsCanBattery {
   char bal_status[96] = "Not started";
 
   // Clock values are BMU RTC seconds since 2000-01-01 (0 = unknown).
-  uint32_t bal_T0 = 0;          // The stored 0x9435 stamp is at or before this
+  uint32_t bal_T0 = 0;          // Both stamps (0x9435, 0x9343) are at or before this
   uint32_t bal_R = 0;           // Clock read just before the last 11 01
   unsigned long bal_R_ms = 0;   // millis() when that clock reply arrived
   uint32_t bal_last_clock = 0;  // Most recent clock reading (any)
@@ -249,6 +249,19 @@ class MgGen1Battery : public UdsCanBattery {
   uint16_t voltageValidTime = 0;
   int limit_message_counter = 0;
   uint8_t previousState = 0;
+
+  // 0x297 comes in two versions: the full frame (on the BMU's FlexCAN_0) and a cut-down copy (FlexCAN_2)
+  // that carries only the HV state (byte 1 bits 0-4) and the contactor status (byte 6 bits 5-6), with
+  // every other byte 0. Depending on the wiring we may see either or both. The full frame always has
+  // byte 4 bits 6-7 set and a checksum in byte 7, so an all-zero remainder identifies the copy.
+  static bool is_297_cut_down(const CAN_frame& f) {
+    const uint8_t* d = f.data.u8;
+    return d[0] == 0 && d[2] == 0 && d[3] == 0 && d[4] == 0 && d[5] == 0 && d[7] == 0;
+  }
+  // Byte 0 of the last full 0x297 (bits 1-3 = fault level), used for both versions so they agree.
+  uint8_t last297Byte0 = 0;
+  // When the "stuck" condition (open, fault level 1 or 3, close requested) was first seen; 0 = not stuck.
+  unsigned long stuckSinceMs = 0;
 
   // UDS sequence states for this battery.
   enum MgUdsState : uint16_t {

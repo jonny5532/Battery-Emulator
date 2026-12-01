@@ -3,17 +3,19 @@
 // Implements the "Reset loop (when the wake input can't be pulled low)" section of
 // experiments/mg5/emu/docs/balancing_strategy.md. Summary:
 //
-//  - The BMU balances only if, at boot, the rest time (RTC minus the 0x9435 stamp) is over
+//  - The BMU balances only if, at boot, the rest time (RTC minus a stored stamp) is over
 //    1800 s, the contactors stay open until it has evaluated the cells (~9.04 s after boot),
 //    and they are then closed with near-zero current.
-//  - The stamp is rewritten 120 s after each boot (then every 600 s). A UDS reset (10 03,
-//    11 01) writes nothing and restarts that timer, so resetting every boot before 120 s
-//    freezes the stamp while the RTC keeps counting.
+//  - The stamp is 0x9435 after a real shutdown, but 0x9343 after a UDS reset. 0x9435 is
+//    rewritten 120 s into each boot and 0x9343 ~600 s in (both then every 600 s). A UDS reset
+//    (10 03, 11 01) writes neither and restarts the timers, so resetting every boot before
+//    120 s freezes both stamps while the RTC keeps counting.
 //
 // Sequence:
 //  1. Hold the contactors open (0x08A without a close request, vehicle frames keep going).
-//  2. Head start: reset, R0 = clock just before 11 01. T0 = R0 + 195 s. Reset again at
-//     R0 + 700 s (the stamp written at boot + 120 s is <= T0, the next would be at 720 s).
+//  2. First reset: R0 = clock just before 11 01. T0 = R0 + 5 s. (A longer "head start" boot
+//     doesn't work: after a reset the rest is measured from the 0x9343 stamp, written ~600 s into
+//     a boot, so any boot after R0 that runs long enough moves it.)
 //  3. Loop: each boot, reset again before R + 110 s (we use R + 100 s).
 //  4. Once the clock read just before a reset is >= T0 + 1800 s, that reset is the final one.
 //  5. Final boot: keep the contactors open >= 9.1 s after the reset reply (we wait 12 s after
@@ -37,19 +39,23 @@
 
 // ---- Tunables (seconds unless noted) ----
 
-// T0 = R0 + 120 (stamp) + 15 (allowance for the reset-to-boot delay d) + 60 (spare).
-static constexpr uint32_t BAL_HEADSTART_T0_OFFSET_S = 195;
-// The head-start boot runs until this long after R0 (next stamp would be at boot + 720 s).
-static constexpr uint32_t BAL_HEADSTART_RESET_AFTER_S = 700;
+// Which stamp the BMU measures the rest from depends on its history: 0x9435 (written 120 s into a
+// boot, then every 600 s) after a real shutdown, 0x9343 (written ~600 s into a boot, then every
+// 600 s) after a UDS reset (seen in the emulator with --log-rest). So no boot after R0 may reach
+// 120 s: then neither stamp is written after R0, both are at or before R0, and T0 = R0.
+// The 5 s covers the whole-second clock (the rest must be strictly over 1800 s).
+static constexpr uint32_t BAL_HEADSTART_T0_OFFSET_S = 5;
 // Loop boots are reset this long after R. Must stay under BAL_LOOP_DEADLINE_S.
 // (Resetting within ~5 s would avoid all EEPROM writes, at the cost of ~20x more boots.)
 static constexpr uint32_t BAL_LOOP_INTERVAL_S = 100;
 // Soft deadline for a loop boot (the doc's "reset before R + 110 s").
 static constexpr uint32_t BAL_LOOP_DEADLINE_S = 110;
-// The stamp is written 120 s into a boot. If more than this has passed since R, the stamp may
-// have moved and T0 is pushed forward.
+// The first boot (after R0) is an ordinary short boot too.
+static constexpr uint32_t BAL_HEADSTART_RESET_AFTER_S = BAL_LOOP_INTERVAL_S;
+// The first stamp write (0x9435) comes 120 s into a boot. If more than this has passed since R,
+// the stamp may have moved and T0 is pushed forward.
 static constexpr uint32_t BAL_STAMP_WRITE_S = 120;
-static constexpr uint32_t BAL_HEADSTART_STAMP_WRITE_S = 720;
+static constexpr uint32_t BAL_HEADSTART_STAMP_WRITE_S = BAL_STAMP_WRITE_S;
 // Rest needed: strictly more than 1800 s. All margin is already in T0.
 static constexpr uint32_t BAL_REST_REQUIRED_S = 1800;
 // Extra seconds added when scheduling the reset that should land on the target clock.
@@ -76,8 +82,10 @@ static constexpr uint32_t BAL_STEP_RETRY_MS = 1000;
 static constexpr uint8_t BAL_MAX_CONSECUTIVE_FAILURES = 6;
 // A UDS sequence taking longer than this is treated as lost.
 static constexpr uint32_t BAL_SEQ_WATCHDOG_MS = 20000;
-// A gap in BMU frames longer than this counts as the BMU going silent (rebooting).
-static constexpr uint32_t BAL_FRAME_GAP_MS = 500;
+// A gap in BMU frames longer than this counts as the BMU going silent (rebooting). Its fastest
+// frames come every 20 ms; a reboot leaves at least ~130 ms (the emulator's reboot, with a 50 ms
+// reset hold, gives ~130-180 ms; real hardware is likely longer).
+static constexpr uint32_t BAL_FRAME_GAP_MS = 110;
 // UDS pause after a reset reply (100 ms ticks): the BMU answers UDS again from ~1.1 s.
 static constexpr uint16_t BAL_POST_RESET_UDS_PAUSE = 25;
 // UDS step timeouts (100 ms ticks).
@@ -171,10 +179,10 @@ static const char* bal_phase_help(uint8_t p) {
     case 1:
       return "Holding the contactors open (power held at 0) until the BMU reports them open.";
     case 2:
-      return "Head-start reset: 10 03, read 0xB064 and the clock (R0), then 11 01. T0 = R0 + 195 s.";
+      return "First reset: 10 03, read 0xB064 and the clock (R0), then 11 01. From here no boot may reach 120 s, so "
+             "neither stamp (0x9435, 0x9343) moves: T0 = R0 + 5 s.";
     case 3:
-      return "Head-start boot running. It writes its 0x9435 stamp at ~120 s (before T0); reset again at R0 + 700 s, "
-             "before the 720 s stamp.";
+      return "First boot running. Must be reset before R0 + 120 s so no stamp is written; scheduled at R0 + 100 s.";
     case 4:
       return "Loop reset: 10 03, read 0xB064 and the clock (R), then 11 01.";
     case 5:
@@ -303,7 +311,7 @@ void MgGen1Battery::bal_begin_reset(BalResetKind kind) {
   bal_seq_running = false;
   switch (kind) {
     case BAL_KIND_HEADSTART:
-      bal_set_phase(BAL_HEADSTART_RESET, "head-start reset");
+      bal_set_phase(BAL_HEADSTART_RESET, "first reset");
       break;
     case BAL_KIND_LOOP:
       bal_set_phase(BAL_LOOP_RESET, "loop reset due");
@@ -359,8 +367,11 @@ void MgGen1Battery::bal_track_bmu_frame(unsigned long now) {
 void MgGen1Battery::bal_handle_0x297(const CAN_frame& rx) {
   const uint8_t hv = rx.data.u8[1] & 0x1F;
   const uint8_t cs = (rx.data.u8[6] >> 5) & 0x03;
-  const uint8_t fl = (rx.data.u8[0] >> 1) & 0x07;
-  const uint8_t wc = (rx.data.u8[2] >> 4) & 0x0F;
+  // The cut-down copy of 0x297 has only the HV state and contactor status; keep the other
+  // signals from the last full frame.
+  const bool full = !is_297_cut_down(rx);
+  const uint8_t fl = full ? (rx.data.u8[0] >> 1) & 0x07 : bal_fault_level;
+  const uint8_t wc = full ? (rx.data.u8[2] >> 4) & 0x0F : bal_warning;
   if (bal_phase_active()) {
     if (hv != bal_hv_state) {
       bal_log("0x297 HV state %u (%s) -> %u (%s)", bal_hv_state, bal_hv_state_name(bal_hv_state), hv,
@@ -381,7 +392,9 @@ void MgGen1Battery::bal_handle_0x297(const CAN_frame& rx) {
   bal_contactor_status = cs;
   bal_fault_level = fl;
   bal_warning = wc;
-  bal_hvil_ok = (rx.data.u8[6] & 0x80) != 0;
+  if (full) {
+    bal_hvil_ok = (rx.data.u8[6] & 0x80) != 0;
+  }
   bal_last_297_ms = millis();
 }
 
@@ -432,7 +445,7 @@ void MgGen1Battery::bal_on_step(uint16_t state, uint8_t sid, const uint8_t* data
   switch (state) {
     case MG_STATE_BAL_START:
       bal_log("reset sequence (%s): sending 10 03", bal_reset_kind == BAL_KIND_HEADSTART
-                                                        ? "head start"
+                                                        ? "first reset"
                                                         : (bal_reset_kind == BAL_KIND_FINAL ? "final" : "loop"));
       if (!send_sequence_message(MG_STATE_BAL_DIAG, SID::DiagnosticSessionControl, (const uint8_t*)"\x03", 1,
                                  BAL_UDS_TIMEOUT, 2)) {
@@ -566,7 +579,7 @@ void MgGen1Battery::bal_on_timeout(uint16_t state) {
 }
 
 // Called with the clock (R candidate) read just before sending 11 01. Validates the clock and
-// decides whether this reset is a head start, a loop reset, or the final one.
+// decides whether this reset is the first one, a loop reset, or the final one.
 void MgGen1Battery::bal_after_clock_read(unsigned long now) {
   const uint32_t R = bal_seq_clock;
   char buf[40];
@@ -577,7 +590,7 @@ void MgGen1Battery::bal_after_clock_read(unsigned long now) {
     const uint32_t expected = bal_last_clock + (uint32_t)((now - bal_last_clock_ms) / 1000);
     if (R + 5 < expected) {
       bal_restart_count++;
-      bal_log("clock %s is %lu s BEHIND the expected value: RTC lost power? Restarting with a new head start", buf,
+      bal_log("clock %s is %lu s BEHIND the expected value: RTC lost power? Restarting with a new first reset", buf,
               (unsigned long)(expected - R));
       bal_T0 = 0;
       bal_reset_kind = BAL_KIND_HEADSTART;
@@ -607,7 +620,7 @@ void MgGen1Battery::bal_after_clock_read(unsigned long now) {
   }
 
   if (bal_T0 == 0) {
-    // Shouldn't happen (T0 is set by the head start), but be safe.
+    // Shouldn't happen (T0 is set by the first reset), but be safe.
     bal_T0 = R;
     bal_log("no T0 yet, T0 := R = %s", buf);
   }
@@ -656,7 +669,7 @@ void MgGen1Battery::bal_after_reset_reply(unsigned long now, bool confirmed_by_r
     case BAL_KIND_HEADSTART:
       bal_T0 = bal_R + BAL_HEADSTART_T0_OFFSET_S;
       bal_next_reset_ms = bal_R_ms + BAL_HEADSTART_RESET_AFTER_S * 1000UL;
-      snprintf(why, sizeof(why), "boot %u (head start)%s; next reset in %u s", bal_boot_count,
+      snprintf(why, sizeof(why), "boot %u (first)%s; next reset in %u s", bal_boot_count,
                confirmed_by_reply ? "" : " [inferred]", (unsigned)BAL_HEADSTART_RESET_AFTER_S);
       bal_set_phase(BAL_HEADSTART_WAIT, why);
       break;
@@ -831,7 +844,8 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
                                                  : true;
       if (reply_ok && frames_ok && !bal_seq_running) {
         if (!bal_gap_since_reset) {
-          bal_log("WARNING: no BMU silence seen after the final reset; did it really reboot?");
+          bal_log("WARNING: no BMU silence (> %u ms) seen after the final reset; did it really reboot?",
+                  (unsigned)BAL_FRAME_GAP_MS);
         }
         bal_closed_ms = 0;
         bal_set_phase(BAL_CLOSING, "evaluation window passed, releasing the hold");
@@ -1011,7 +1025,9 @@ String MgGen1Battery::bal_get_html() {
         bal_cu(w, now - bal_frames_back_ms);
         w += " ago";
       } else {
-        w += "; <span style='color:#ffd54f'>no BMU silence seen yet</span>";
+        snprintf(buf, sizeof(buf), "; <span style='color:#ffd54f'>no BMU silence (&gt; %lu ms) seen yet</span>",
+                 (unsigned long)BAL_FRAME_GAP_MS);
+        w += buf;
       }
       bal_row(s, "Reset reply (51 01)", w);
     }
@@ -1021,8 +1037,8 @@ String MgGen1Battery::bal_get_html() {
       const uint32_t stamp_s = hs ? BAL_HEADSTART_STAMP_WRITE_S : BAL_STAMP_WRITE_S;
       String w;
       bal_cd(w, (long)(bal_R_ms + stamp_s * 1000UL) - (long)now);
-      snprintf(buf, sizeof(buf), " <span style='color:#aaa'>(R + %lu s%s)</span>", (unsigned long)stamp_s,
-               hs ? ", head-start boot: the 120 s stamp is expected and already inside T0" : "");
+      snprintf(buf, sizeof(buf), " <span style='color:#aaa'>(R%s + %lu s)</span>", hs ? "0" : "",
+               (unsigned long)stamp_s);
       w += buf;
       bal_row(s, "Stamp-write deadline", w);
     }
@@ -1147,7 +1163,7 @@ String MgGen1Battery::bal_get_html() {
       snprintf(buf, sizeof(buf),
                "<tr><td style='padding:0 8px 0 0'>%u</td><td style='padding:0 8px'>%s</td>"
                "<td style='padding:0 8px'>%s</td><td style='padding:0 8px'>%.1f s</td>",
-               b.n, b.kind == BAL_KIND_HEADSTART ? "head" : (b.kind == BAL_KIND_FINAL ? "FINAL" : "loop"), clk,
+               b.n, b.kind == BAL_KIND_HEADSTART ? "first" : (b.kind == BAL_KIND_FINAL ? "FINAL" : "loop"), clk,
                b.lived_ms / 1000.0);
       s += buf;
       snprintf(buf, sizeof(buf), "<td style='padding:0 8px'>%lu ms</td><td style='padding:0 8px'>%lu / %lu</td></tr>",

@@ -1,7 +1,9 @@
 // Drives the MG Gen1 balancing reset loop against a crude simulated BMU, modelled on
 // experiments/mg5/emu/docs/balancing_strategy.md:
 //  - RTC keeps counting across resets.
-//  - The 0x9435 stamp is written at boot + 120 s, then every 600 s.
+//  - Two stamps: 0x9435 written at boot + 120 s and 0x9343 at boot + ~600 s, both then every
+//    600 s. The rest is measured from 0x9435 after a power-on boot, but from 0x9343 after a
+//    UDS reset.
 //  - 11 01 (in an extended session) answers 51 01, then the BMU goes silent and reboots.
 //  - At boot + 9.04 s it evaluates the cells if the contactors are still open; balancing is
 //    enabled once closed if that evaluation saw a rest > 1800 s.
@@ -27,9 +29,13 @@ struct FakeBmu {
   uint32_t rtc_base = 0;  // RTC (s since 2000) at now == 0
   uint64_t boot_ms = 0;
   uint64_t silent_until = 0;
-  uint64_t reset_at = 0;  // pending reboot after 51 01
-  uint32_t stamp = 0;
+  uint64_t reset_at = 0;   // pending reboot after 51 01
+  uint32_t stamp = 0;      // 0x9435
+  uint32_t stamp9343 = 0;  // 0x9343
   uint64_t next_stamp_ms = 0;
+  uint64_t next_9343_ms = 0;
+  bool booted_by_reset = false;
+  int stamp_writes_at_eval = -1;
   bool extended = false;
   bool close_requested = false;
   uint64_t close_req_since = 0;
@@ -52,6 +58,7 @@ struct FakeBmu {
     boots++;
     boot_ms = now;
     next_stamp_ms = now + 120040;
+    next_9343_ms = now + 600000;
     extended = false;
     evaluated = false;
     eval_ok = false;
@@ -160,6 +167,7 @@ struct FakeBmu {
       reset_at = 0;
       silent_until = now + 1500;
       boot();
+      booted_by_reset = true;
     }
     if (!alive())
       return;
@@ -169,11 +177,17 @@ struct FakeBmu {
       stamp_writes++;
       next_stamp_ms += 600000;
     }
+    if (now >= next_9343_ms) {
+      stamp9343 = rtc();
+      stamp_writes++;
+      next_9343_ms += 600000;
+    }
     const uint64_t age = now - boot_ms;
     if (!evaluated && age >= 9040) {
       evaluated = true;
       if (hv == 1 && !close_requested) {
-        eval_rest = rtc() - 9 - stamp;  // rest at boot
+        eval_rest = rtc() - 9 - (booted_by_reset ? stamp9343 : stamp);  // rest at boot
+        stamp_writes_at_eval = stamp_writes;
         eval_ok = eval_rest > 1800;
         last_eval_rest = eval_rest;
       }
@@ -217,6 +231,7 @@ struct Rig {
     bmu.boot();
     // The pack has been running for a while: stamp is recent.
     bmu.stamp = bmu.rtc() - 30;
+    bmu.stamp9343 = bmu.rtc() - 30;
   }
 
   void run_ms(uint64_t ms) {
@@ -253,7 +268,7 @@ TEST(MgGen1BalancingTests, ResetLoopEndsInBalancing) {
   ASSERT_EQ(rig.bmu.hv, 3);  // normal operation closes the contactors
   EXPECT_FALSE(rig.battery.is_balancing_active());
 
-  const uint32_t stamp_before = rig.bmu.stamp;
+  const int writes_before = rig.bmu.stamp_writes;
   const int boots_at_start = rig.bmu.boots;
   rig.battery.initiate_balancing();
   rig.run_ms(5000);
@@ -261,22 +276,20 @@ TEST(MgGen1BalancingTests, ResetLoopEndsInBalancing) {
   EXPECT_EQ(rig.bmu.hv, 1);  // held open
   EXPECT_EQ(datalayer.battery.status.max_charge_power_W, 0u);
 
-  // Head start + loop: about 195 + 1800 s from R0, plus the final hold.
+  // First reset straight after opening.
   rig.run_ms(5000);
-  EXPECT_EQ(rig.bmu.boots, boots_at_start + 1);  // head-start reset done
-  const uint32_t R0 = rig.bmu.rtc();
+  EXPECT_EQ(rig.bmu.boots, boots_at_start + 1);
 
-  // During the loop the stamp must only ever be written once (the head-start boot's 120 s).
+  // Loop: every boot reset before 120 s, so no stamp (0x9435 or 0x9343) is written.
   rig.run_ms(1000 * 1000);
   EXPECT_TRUE(rig.battery.is_balancing_active());
   EXPECT_EQ(rig.bmu.hv, 1);
-  const uint32_t stamp_after_headstart = rig.bmu.stamp;
-  EXPECT_NE(stamp_after_headstart, stamp_before);
-  EXPECT_LE(stamp_after_headstart, R0 + 195);
+  EXPECT_EQ(rig.bmu.stamp_writes, writes_before) << "a stamp was written during the loop";
 
-  rig.run_ms(1100 * 1000);
-  EXPECT_EQ(rig.bmu.stamp, stamp_after_headstart) << "stamp moved during the loop";
+  // T0 = R0 + 5 s, so the final boot comes ~1805 s after R0, then the 12 s hold.
+  rig.run_ms(900 * 1000);
   EXPECT_EQ(rig.bmu.hv, 3);
+  EXPECT_EQ(rig.bmu.stamp_writes_at_eval, writes_before) << "a stamp moved before the final evaluation";
   EXPECT_GT(rig.bmu.last_eval_rest, 1800u);
   EXPECT_TRUE(rig.bmu.eval_ok);
 
@@ -292,9 +305,9 @@ TEST(MgGen1BalancingTests, ResetLoopEndsInBalancing) {
   EXPECT_TRUE(rig.battery.is_balancing_active());
   EXPECT_EQ(datalayer.battery.status.max_charge_power_W, 0u);
 
-  // Rough boot count: 1 head start, then ~ (1995 - 700) / 100 loop boots.
-  EXPECT_GE(rig.bmu.boots - boots_at_start, 12);
-  EXPECT_LE(rig.bmu.boots - boots_at_start, 18);
+  // Rough boot count: one every 100 s for ~1805 s, plus the final one.
+  EXPECT_GE(rig.bmu.boots - boots_at_start, 18);
+  EXPECT_LE(rig.bmu.boots - boots_at_start, 22);
 
   rig.battery.end_balancing();
   rig.run_ms(3000);
