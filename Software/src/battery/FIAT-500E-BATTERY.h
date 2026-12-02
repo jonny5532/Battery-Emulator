@@ -56,6 +56,7 @@ class Fiat500eBattery : public UdsCanBattery {
   static const uint16_t CLEAR_DTC_TIMEOUT_TICKS = 25;
 
   void set_variant(uint8_t cells, uint32_t capacity_Wh);  // from DID A029
+  void balancing_html(String& content);                   // per-cell SOC + balancing preconditions
 
   // Track whether we've already tried request_enable_contactors()
   bool enable_write_attempted = false;
@@ -89,11 +90,15 @@ class Fiat500eBattery : public UdsCanBattery {
   static const uint16_t ISOLATION_NOT_MEASURED = 4194;
   static const uint16_t DID_CELLS_FIRST = 0xA100;  // A100..A108: 12 x u16 cell mV each (9 AFEs)
   static const uint16_t DID_CELLS_LAST = 0xA108;
+  static const uint16_t DID_CELL_SOC_FIRST = 0xB004;  // B004..B00C: 12 x u8 per-cell SOC each, 100/255 %
+  static const uint16_t DID_CELL_SOC_LAST = 0xB00C;
 
   uint8_t contactor_enable = 0x01;  // DID A004, 0x01 = not read yet
   bool contactor_enable_read = false;
 
-  uint8_t balancing_cells = 0;  // DID A070 [26]
+  uint8_t balancing_cells = 0;       // DID A070 [26]
+  uint8_t cell_soc[MAX_CELLS] = {};  // DIDs B004..B00C, the BPCM's per-cell SOC that balancing works on
+  uint16_t cell_soc_read = 0;        // bit n = DID B004 + n received
   // DID A016, kOhm. Index 0 = HV+ side, 1 = HV- side, 2 = total. Index [0] = contactors closed,
   // [1] = contactors open.
   uint16_t iso_kohm[2][3] = {};
