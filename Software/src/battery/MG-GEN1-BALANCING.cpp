@@ -287,7 +287,10 @@ bool MgGen1Battery::bal_holds_contactors_open() const {
 }
 
 bool MgGen1Battery::bal_holds_power_zero() const {
-  return bal_phase_active();
+  // Zero until balancing is confirmed. After that the inverter can use the pack: the BMU
+  // balances through current in either direction. A newly active fault still ends balancing
+  // for the power cycle, so heavy use that trips a BMU warning will cut the session short.
+  return bal_phase_active() && bal_phase != BAL_BALANCING;
 }
 
 void MgGen1Battery::bal_log(const char* fmt, ...) {

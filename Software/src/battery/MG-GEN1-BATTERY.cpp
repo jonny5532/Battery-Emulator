@@ -336,8 +336,8 @@ void MgGen1Battery::update_values() {
   }
 
   if (bal_holds_power_zero()) {
-    // Balancing experiment: no power while the contactors are held open, and
-    // near-zero current while the BMU balances (it stops with current flowing).
+    // Balancing experiment: no power while the contactors are held open or
+    // the close is being confirmed. Released once the BMU reports balancing.
     datalayer_battery->status.max_charge_power_W = 0;
     datalayer_battery->status.max_discharge_power_W = 0;
   }
