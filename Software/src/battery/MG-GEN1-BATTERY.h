@@ -52,11 +52,13 @@ class MgGen1Battery : public UdsCanBattery {
     BAL_FINAL_RESET,      // Doing the final reset (clock >= T0 + 1800 s)
     BAL_FINAL_HOLD,       // Final boot: contactors held open while the BMU evaluates the cells
     BAL_CLOSING,          // Hold released, waiting for the contactors to close
-    BAL_CONFIRMING,       // Closed, waiting for 0x293 byte 1 bit 0
-    BAL_BALANCING,        // 0x293 says balancing is enabled; power held at 0
+    BAL_CONFIRMING,       // Closed, waiting for 0x293 to show cells selected
+    BAL_BALANCING,        // 0x293 says balancing is running; power released
     BAL_STOPPED,          // Stopped by the user
     BAL_FAILED,           // Closed but balancing never showed up
     BAL_ERROR,            // Gave up (UDS failures, no contactor feedback, ...)
+    BAL_COMPLETED,        // The BMU ended the session normally (0x293 byte 2 bit 2)
+    BAL_ABORTED,          // Balancing ended without the completed bit (new fault, contactors opened, ...)
   };
   // What a reset sequence is for.
   enum BalResetKind : uint8_t { BAL_KIND_HEADSTART, BAL_KIND_LOOP, BAL_KIND_FINAL };
@@ -74,6 +76,8 @@ class MgGen1Battery : public UdsCanBattery {
   void bal_after_clock_read(unsigned long now);
   void bal_after_reset_reply(unsigned long now, bool confirmed_by_reply);
   void bal_schedule_next_loop_reset();
+  uint32_t bal_required_rest_s(unsigned long now, int16_t* temp_dC) const;
+  void bal_update_required_rest(unsigned long now);
   void bal_track_bmu_frame(unsigned long now);
   void bal_handle_0x293(const CAN_frame& rx_frame);
   void bal_handle_0x297(const CAN_frame& rx_frame);
@@ -92,10 +96,15 @@ class MgGen1Battery : public UdsCanBattery {
   char bal_status[96] = "Not started";
 
   // Clock values are BMU RTC seconds since 2000-01-01 (0 = unknown).
-  uint32_t bal_T0 = 0;          // Both stamps (0x9435, 0x9343) are at or before this
-  uint32_t bal_R = 0;           // Clock read just before the last 11 01
-  unsigned long bal_R_ms = 0;   // millis() when that clock reply arrived
-  uint32_t bal_last_clock = 0;  // Most recent clock reading (any)
+  uint32_t bal_T0 = 0;  // Both stamps (0x9435, 0x9343) are at or before this
+  // Rest the BMU needs at the final boot (s): 1800 for NMC; temperature-dependent for LFP.
+  // Re-evaluated at each reset, so a pack that cools past a threshold just loops for longer.
+  uint32_t bal_rest_required_s = 1800;
+  int16_t bal_rest_temp_dC = INT16_MIN;  // Temperature it was chosen for (INT16_MIN = unknown)
+  unsigned long bal_temps_valid_ms = 0;  // When 0x2A2 last carried a valid min and max
+  uint32_t bal_R = 0;                    // Clock read just before the last 11 01
+  unsigned long bal_R_ms = 0;            // millis() when that clock reply arrived
+  uint32_t bal_last_clock = 0;           // Most recent clock reading (any)
   unsigned long bal_last_clock_ms = 0;
   uint32_t bal_seq_clock = 0;  // Clock read within the current reset sequence
   unsigned long bal_seq_clock_ms = 0;
@@ -131,7 +140,14 @@ class MgGen1Battery : public UdsCanBattery {
   unsigned long bal_last_297_ms = 0;
   uint8_t bal_293_raw[8] = {0};
   bool bal_293_seen = false;
-  bool bal_balancing_flag = false;  // 0x293 byte 1 bit 0
+  // 0x293: byte 1 = cells still selected (0 = not balancing), byte 3 bit 0 = active (with byte 1 != 0),
+  // byte 2 bit 2 = session completed normally (set ~0.1 s before byte 1 drops to 0 at the 8 h end).
+  bool bal_balancing_flag = false;     // byte 1 != 0 or byte 3 bit 0
+  uint8_t bal_cells_selected = 0;      // byte 1
+  uint8_t bal_cells_at_start = 0;      // byte 1 when balancing first showed up in this run
+  bool bal_completed_bit = false;      // byte 2 bit 2, live
+  bool bal_completed_latched = false;  // byte 2 bit 2 seen since balancing started in this run
+  unsigned long bal_balancing_since_ms = 0;
   unsigned long bal_flag_changed_ms = 0;
   unsigned long bal_closed_ms = 0;  // When HV state 3 was first seen in this attempt
   unsigned long bal_open_ok_since_ms = 0;

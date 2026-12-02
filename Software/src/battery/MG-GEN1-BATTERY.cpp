@@ -504,6 +504,9 @@ void MgGen1Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
         // Min cell temp
         datalayer_battery->status.temperature_min_dC = ((rx_frame.data.u8[5] << 8) / 50) - 400;
       }
+      if (rx_frame.data.u8[0] < 0xfe && rx_frame.data.u8[5] < 0xfe) {
+        bal_temps_valid_ms = millis();
+      }
       // Coolant temp
       // ((rx_frame.data.u8[1] << 8)/50) - 400;
 
