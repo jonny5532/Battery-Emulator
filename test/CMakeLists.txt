@@ -151,6 +151,7 @@ add_executable(tests
     ../Software/src/battery/MEB-BATTERY.cpp
     ../Software/src/battery/MG-5-BATTERY.cpp
     ../Software/src/battery/MG-GEN1-BATTERY.cpp
+    ../Software/src/battery/MG-GEN1-BALANCING.cpp
     ../Software/src/battery/NISSAN-LEAF-BATTERY.cpp
     ../Software/src/battery/ORION-BMS.cpp
     ../Software/src/battery/PYLON-BATTERY.cpp
