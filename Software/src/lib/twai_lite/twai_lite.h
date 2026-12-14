@@ -6,7 +6,7 @@
 #include "freertos/queue.h"
 #include "esp_intr_alloc.h"
 #include <soc/gpio_sig_map.h>  // TWAI_TX_IDX / TWAI_RX_IDX
-#include <soc/periph_defs.h>    // PERIPH_TWAI_MODULE
+#include <soc/periph_defs.h>
 #include <soc/interrupts.h>     // ETS_TWAI_INTR_SOURCE
 
 /* TWAI_Lite: Minimal native CAN (TWAI) driver for the ESP32/ESP32-S3 built-in

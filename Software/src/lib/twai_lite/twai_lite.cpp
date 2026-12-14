@@ -5,6 +5,9 @@
 //--- Header for periph_module_enable/reset/disable
 #include <esp_private/periph_ctrl.h>
 #include <soc/soc.h>
+//--- twai_ll_enable_bus_clock/reset_register (PERIPH_TWAI_MODULE was removed
+//    from periph_module_t in newer ESP-IDF)
+#include <hal/twai_ll.h>
 //--- IRAM-safe FreeRTOS queues (xQueueCreateWithCaps) for the IRAM ISR
 #include <freertos/idf_additions.h>
 #include <esp_heap_caps.h>
@@ -251,8 +254,10 @@ bool TWAI_Lite::begin(const TWAI_Lite_Speed& speed, gpio_num_t tx_pin, gpio_num_
 
   // Enable the clock and reset the peripheral (it comes out of the reset in
   // reset mode, so the TX output stays recessive while the pins are routed)
-  periph_module_enable(PERIPH_TWAI_MODULE);
-  periph_module_reset(PERIPH_TWAI_MODULE);
+  PERIPH_RCC_ATOMIC() {
+    twai_ll_enable_bus_clock(0, true);
+    twai_ll_reset_register(0);
+  }
 
   // Enter reset mode (required to write the configuration registers)
   *reg(REG_MODE) = MODE_RM;
@@ -313,7 +318,9 @@ void TWAI_Lite::end() {
   portENTER_CRITICAL(&_spinlock);
   *reg(REG_CMD) |= CMD_AT;    // abort any transmission
   *reg(REG_MODE) = MODE_RM;   // back to reset mode
-  periph_module_disable(PERIPH_TWAI_MODULE);
+  PERIPH_RCC_ATOMIC() {
+    twai_ll_enable_bus_clock(0, false);
+  }
   portEXIT_CRITICAL(&_spinlock);
 }
 
