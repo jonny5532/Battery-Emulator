@@ -986,8 +986,16 @@ void Mg4Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       // source of truth for the contactor state machine, the
       // contactors_engaged reporting and the UDS info page.
       if ((rx_frame.data.u8[21] & 0x0F) != pack_contactors.state) {
+        const bool was_precharging = pack_contactors.isPrecharging();
         pack_contactors.state = rx_frame.data.u8[21] & 0x0F;
         logging.printf("[MG4] Precharge/contactor state changed to %d\n", pack_contactors.state);
+        // Where the precharge started and ended (closed, or given up).
+        if (was_precharging || pack_contactors.isPrecharging()) {
+          log_precharge_sample(was_precharging ? "Precharge ended" : "Precharge started");
+        }
+        if (was_precharging) {
+          precharge_log_armed = false;
+        }
       }
       pack_contactors.received = true;
       if (acsnap_wake_watch && acsnap_wake_state == 0xFF) {
@@ -1045,6 +1053,36 @@ void Mg4Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
             }
             ntsc_serial[28] = 0;
           }
+        }
+      }
+      break;
+    case 0x309:
+      // 12V supply and balancing-running flag (see BAL_309_SUPPLY_PDU).
+      for (int i = 0; i + 12 <= rx_frame.DLC; i += 12) {
+        const uint8_t* p = &rx_frame.data.u8[i];
+        if (p[3] != 8) {
+          break;
+        }
+        const uint32_t pdu = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+        if (pdu == BAL_309_SUPPLY_PDU) {
+          bms_12v_dV = p[4 + 4];
+          bms_link_raw = (uint16_t)((p[4 + 6] << 8) | p[4 + 7]);
+          // Log the precharge as it happens, so a failed one (P0C78-00) shows
+          // whether the link rose too slowly or levelled off short of 95%.
+          if (precharge_attempt_active() && bms_link_raw != LINK_309_INVALID) {
+            log_precharge_sample("Precharge");
+          }
+        } else if (pdu == BAL_309_FLAG_PDU) {
+          const bool running = (p[4 + 5] & BAL_RUNNING_BIT) != 0;
+          if (bal_flag_seen && running != bal_running) {
+            const int16_t dA = datalayer.battery.status.current_dA;
+            const unsigned abs_dA = (unsigned)(dA < 0 ? -dA : dA);
+            logging.printf("[MG4] BMS balancing %s (12V supply %u.%uV, current %s%u.%uA)\n",
+                           running ? "running" : "stopped", (unsigned)(bms_12v_dV / 10), (unsigned)(bms_12v_dV % 10),
+                           dA < 0 ? "-" : "", abs_dA / 10, abs_dA % 10);
+          }
+          bal_running = running;
+          bal_flag_seen = true;
         }
       }
       break;
@@ -1384,6 +1422,43 @@ bool Mg4Battery::record_contactor_reclose(unsigned long now_ms) {
   // Return true if the most recent reclose falls within the reclose window (ie,
   // happened too quickly)
   return (now_ms - reclose_times[reclose_pos]) <= RECLOSE_WINDOW_MS;
+}
+
+// Is a precharge under way: the pack precharging (which also covers one left
+// over from before a BE reboot), or us closing and the pack not yet having
+// given up on this attempt?
+bool Mg4Battery::precharge_attempt_active() {
+  const bool closing = contactorState == ContactorState::CLOSING;
+  if (closing && !precharge_log_was_closing) {
+    precharge_log_armed = true;  // a new close attempt
+  }
+  precharge_log_was_closing = closing;
+  return pack_contactors.isPrecharging() || (closing && precharge_log_armed);
+}
+
+// One log line: the BMS's link voltage (0x309) as a share of its pack voltage
+// (0x12C), and the pack current, also from 0x12C.
+void Mg4Battery::log_precharge_sample(const char* what) {
+  const uint32_t pack_dV = datalayer.battery.status.voltage_dV;
+  const int16_t dA = datalayer.battery.status.current_dA;
+  const unsigned abs_dA = (unsigned)(dA < 0 ? -dA : dA);
+  const char* sign = dA < 0 ? "-" : "";
+  if (bms_link_raw == LINK_309_INVALID) {
+    logging.printf("[MG4] %s: link not measured, pack %u.%uV, current %s%u.%uA\n", what, (unsigned)(pack_dV / 10),
+                   (unsigned)(pack_dV % 10), sign, abs_dA / 10, abs_dA % 10);
+    return;
+  }
+  const uint32_t link_cV = (uint32_t)bms_link_raw * 25;  // 0.25V/bit
+  if (pack_dV == 0) {
+    logging.printf("[MG4] %s: link %u.%02uV, pack voltage unknown, current %s%u.%uA\n", what, (unsigned)(link_cV / 100),
+                   (unsigned)(link_cV % 100), sign, abs_dA / 10, abs_dA % 10);
+    return;
+  }
+  const uint32_t permille = (link_cV * 100u) / pack_dV;  // link_cV / (pack_dV * 10) * 1000
+  logging.printf("[MG4] %s: link %u.%02uV (%u.%u%% of pack %u.%uV, needs 95%%), current %s%u.%uA\n", what,
+                 (unsigned)(link_cV / 100), (unsigned)(link_cV % 100), (unsigned)(permille / 10),
+                 (unsigned)(permille % 10), (unsigned)(pack_dV / 10), (unsigned)(pack_dV % 10), sign, abs_dA / 10,
+                 abs_dA % 10);
 }
 
 bool Mg4Battery::is_sleeping() {
@@ -1887,17 +1962,31 @@ const char* Mg4Battery::bal_no_plan_hint() const {
   return "cell spread below the BMS threshold";
 }
 
-// Likely reason the remaining minutes stopped falling. The BMS also pauses for
-// a 12V supply at or below 12.1V and a second (AFE?) temperature, which aren't
-// visible here.
+// Likely reason the BMS isn't running a planned balance. Below 12.4V the
+// supply is only a cause if it dipped to 12.1V at some point, but nothing
+// else restarts balancing until it is back at 12.4V. The BMS also pauses for
+// a second (AFE?) temperature, which isn't visible here.
 const char* Mg4Battery::bal_inhibit_hint() const {
+  if (bms_12v_dV != 0 && bms_12v_dV <= BAL_12V_STOP_DV) {
+    return "12V supply at or below 12.1V (restarts at 12.4V)";
+  }
+  if (bms_12v_dV != 0 && bms_12v_dV < BAL_12V_RESTART_DV) {
+    return "12V supply under 12.4V after a dip (restarts at 12.4V)";
+  }
+  const int16_t dA = datalayer.battery.status.current_dA;
+  if (dA > BAL_INHIBIT_CURRENT_DA || dA < -BAL_INHIBIT_CURRENT_DA) {
+    return "pack current above 2A (restarts ~11s after it drops)";
+  }
   if (bms_soc_centipercent <= BAL_INHIBIT_SOC_CP) {
     return "SoC at or below 10%";
   }
   if (datalayer.battery.status.temperature_max_dC >= 900) {
     return "cell temperature near 95C";
   }
-  return "unknown (12V supply at or below 12.1V, or AFE temperature?)";
+  if (bms_12v_dV == 0) {
+    return "unknown (12V supply not reported: at or below 12.1V?)";
+  }
+  return "unknown (AFE temperature?)";
 }
 
 void Mg4Battery::transmit_can(unsigned long currentMillis) {
@@ -2233,6 +2322,9 @@ void Mg4Battery::bal_reset() {
   bal_last_cell = 0;
   bal_have_sum = false;
   memset(bal_page_seen, 0, sizeof(bal_page_seen));
+  bal_flag_seen = false;
+  bal_running = false;
+  bms_12v_dV = 0;
 }
 
 // Log one summary line per complete sweep (every cell seen since the last
@@ -2356,6 +2448,9 @@ void Mg4Battery::render_bal_cycle_html(String& html) {
         html += "awake, waiting for 0xB0E5 page 7";
       } else if (!bal_hold_have_sum) {
         html += "sleep accepted, waiting for a full 0x689 sweep";
+      } else if (bal_flag_seen && !bal_running) {
+        html += "balancing paused (0x309 flag clear). Likely: ";
+        html += bal_inhibit_hint();
       } else if (bal_stall_sweeps >= BAL_PAUSE_SWEEPS) {
         html += "balancing paused: remaining time not falling. Likely: ";
         html += bal_inhibit_hint();
@@ -2402,7 +2497,19 @@ void Mg4Battery::render_balancing_html(String& html) {
   }
 
   html += "<h3>Cell balancing remaining (0x689 slot 0x0D)</h3>";
-  snprintf(buf, sizeof(buf), "%u/%u cells reported, %u balancing", (unsigned)seen,
+  // Running now and the 12V supply, from 0x309.
+  html += "Balancing running now: ";
+  html += bal_flag_seen ? (bal_running ? "yes" : "no") : "not reported";
+  if (bms_12v_dV != 0) {
+    snprintf(buf, sizeof(buf), ", BMS 12V supply %u.%uV", (unsigned)(bms_12v_dV / 10), (unsigned)(bms_12v_dV % 10));
+    html += buf;
+  }
+  if (bal_flag_seen && !bal_running && nonzero > 0) {
+    html += "<br>Time left but not running. Likely: ";
+    html += bal_inhibit_hint();
+  }
+  html += "<br>";
+  snprintf(buf, sizeof(buf), "%u/%u cells reported, %u with time left", (unsigned)seen,
            (unsigned)datalayer.battery.info.number_of_cells, (unsigned)nonzero);
   html += buf;
   if (nonzero == 0) {

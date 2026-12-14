@@ -478,8 +478,9 @@ class Mg4Battery : public UdsCanBattery {
   static constexpr uint8_t BAL_SLOT = 0x0D;
   static constexpr uint8_t BAL_MAX_CELLS = 120;  // MG HS gen2 has 120 cells
   static constexpr uint16_t BAL_NOT_SEEN = 0xFFFF;
-  // Worst-case rendered size: header text plus "120: 1092h15m<br>" per cell.
-  static constexpr uint32_t BAL_HTML_BUDGET = 256 + BAL_MAX_CELLS * 18;
+  // Worst-case rendered size: header and 0x309 status text plus
+  // "120: 1092h15m<br>" per cell.
+  static constexpr uint32_t BAL_HTML_BUDGET = 448 + BAL_MAX_CELLS * 18;
 
   uint16_t bal_demand[BAL_MAX_CELLS];
   // Last cell index reported on slot 0x0D (0 = none yet), to spot each sweep
@@ -494,6 +495,45 @@ class Mg4Battery : public UdsCanBattery {
 
   void bal_sweep_complete();
   void bal_reset();
+
+  // ---- 0x309: 12V supply and balancing-running flag ----
+  // 0x309 carries 12-byte sub-PDUs (3-byte ID, length 8, 8 data bytes).
+  // Sub-PDU 0x000518 data byte 4 is the BMS's 12V supply, 0.1V/bit. Sub-PDU
+  // 0x000517 data byte 5 bit 1 is set while balancing is running (bit 6
+  // toggles by itself, bits 3-4 are set from ~2s after wake). Running a
+  // planned balance stops at a 12V supply <= 12.1V and only restarts at
+  // >= 12.4V, ~10s later; it also stops ~1 min into a pack current above 2A
+  // (either way) and restarts ~11s after the current drops. While stopped,
+  // the 0x689 minutes don't fall. Measured by emulating the firmware, see
+  // docs/external/balancing-pause.md in the emulator repo.
+  static constexpr uint32_t BAL_309_SUPPLY_PDU = 0x000518;
+  static constexpr uint32_t BAL_309_FLAG_PDU = 0x000517;
+  static constexpr uint8_t BAL_RUNNING_BIT = 0x02;
+  static constexpr uint8_t BAL_12V_STOP_DV = 121;
+  static constexpr uint8_t BAL_12V_RESTART_DV = 124;
+  static constexpr int16_t BAL_INHIBIT_CURRENT_DA = 20;
+
+  bool bal_flag_seen = false;  // 0x309 balancing flag received since the last wake
+  bool bal_running = false;    // the BMS is balancing right now
+  uint8_t bms_12v_dV = 0;      // 0 = not reported since the last wake
+
+  // Sub-PDU 0x000518 data bytes 6-7 (big endian) are the BMS's DC link
+  // voltage, measured after the contactors: 0.25V/bit, 0xFFFF while it isn't
+  // measuring (contactors and precharge relay open). The BMS's precharge check
+  // needs it to reach 95% of the pack voltage within ~1s of the precharge relay
+  // closing, or it gives up with P0C78-00. Confirmed against a real vehicle
+  // capture and by emulating the firmware. The first sample after the relay
+  // closes can be implausible (seen: 3420V).
+  static constexpr uint16_t LINK_309_INVALID = 0xFFFF;
+  uint16_t bms_link_raw = LINK_309_INVALID;
+  // Per-sample precharge logging: armed when we enter CLOSING, disarmed when
+  // the pack leaves precharge, so a close the pack gave up on doesn't keep
+  // logging while we sit in CLOSING.
+  bool precharge_log_armed = false;
+  bool precharge_log_was_closing = false;
+
+  bool precharge_attempt_active();
+  void log_precharge_sample(const char* what);
 
   void render_balancing_html(String& html);
 
