@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <deque>
+#include <string>
 #include <vector>
 #include "../../Software/src/battery/BATTERIES.h"
 #include "../../Software/src/battery/MG-4-BATTERY.h"
@@ -21,15 +23,33 @@ class TestableMg4Battery : public Mg4Battery {
   using Mg4Battery::bal_last_sum;
   using Mg4Battery::bal_page;
   using Mg4Battery::bal_page_seen;
+  using Mg4Battery::bal_running;
   using Mg4Battery::BAL_SILENCE_TIMEOUT_MS;
   using Mg4Battery::bal_status_polls;
   using Mg4Battery::BalCycle;
   using Mg4Battery::batteryIdentified;
+  using Mg4Battery::bms_12v_dV;
+  using Mg4Battery::bms_clock_decode;
+  using Mg4Battery::bms_clock_encode;
+  using Mg4Battery::bms_pn;
+  using Mg4Battery::bms_pn_received;
+  using Mg4Battery::clock_moved;
+  using Mg4Battery::clock_refused;
   using Mg4Battery::contactorState;
   using Mg4Battery::DRIVE_MODE_FRAMES;
   using Mg4Battery::mg4_seq_start;
   using Mg4Battery::mg4_seq_tick;
+  using Mg4Battery::NM_PN_DEFAULT;
+  using Mg4Battery::qb_attempted;
+  using Mg4Battery::QB_CLOCK_STEP_S;
+  using Mg4Battery::qb_low_cell_max_mV;
+  using Mg4Battery::qb_result;
+  using Mg4Battery::qb_step;
+  using Mg4Battery::qb_test;
+  using Mg4Battery::QB_TOP_CELL_MV;
+  using Mg4Battery::QbStep;
   using Mg4Battery::reclose_blocked;
+  using Mg4Battery::security_access_key;
   using Mg4Battery::seq_08a_flag;
   using Mg4Battery::seq_08a_level;
   using Mg4Battery::seq_08a_request;
@@ -2239,3 +2259,491 @@ TEST_F(Mg4SocFixTest, NmcIsLeftAlone) {
   EXPECT_EQ(reported(), 10000);
 }
 #endif  // MG4_AC_SNAP
+
+// Quick balance against a simulated BMS that answers UDS with real ISO-TP
+// frames and delays: session, security access, its clock and the re-learn.
+class Mg4QuickBalanceTest : public Mg4SleepTest {
+ protected:
+  using Step = TestableMg4Battery::QbStep;
+  static constexpr int64_t START_OF_DAY_S = 8 * 3600;  // the BMS clock at now = 0
+  static constexpr int64_t STEP_S = TestableMg4Battery::QB_CLOCK_STEP_S;
+
+  // The BMS
+  uint16_t max_mV = 3385, min_mV = 3346;
+  int16_t current_dA = 0;
+  bool needs_unlock = false, accept_key = true, locked = false;
+  bool answer_clock_write = true;
+  int refuse_write_from = 0;  // refuse the nth clock write and later ones with refuse_nrc
+  uint8_t refuse_nrc = 0x22;
+  int glitch_read = 0;       // the nth clock read gives 2000-01-01
+  bool glitch_zero = false;  // ... or all zeros
+  bool glitch_all = false;   // every read is off by another hour
+  int64_t clock_offset = 0;  // what the clock was moved by
+  int clock_reads = 0, relearns = 0;
+  std::vector<int64_t> clock_writes;  // offset from the right time, per accepted write
+  std::vector<bool> written_closed;   // were the contactors closed then?
+  struct Reply {
+    int due_ms;
+    std::vector<uint8_t> payload;
+  };
+  std::deque<Reply> replies;
+  std::vector<uint8_t> request;
+  size_t request_len = 0;
+  int ms = 0;
+  bool was_open = false;
+
+  void TearDown() override {
+    user_selected_mg4_quick_balance = false;
+    Mg4SleepTest::TearDown();
+  }
+
+  void uds_frame(std::vector<uint8_t> bytes) {
+    CAN_frame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ID = 0x7ED;
+    frame.FD = true;
+    frame.DLC = 8;
+    std::copy(bytes.begin(), bytes.end(), frame.data.u8);
+    battery->handle_incoming_can_frame(frame);
+  }
+
+  void uds_send(const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> bytes;
+    if (payload.size() <= 7) {
+      bytes.push_back(payload.size());
+      bytes.insert(bytes.end(), payload.begin(), payload.end());
+      uds_frame(bytes);
+      return;
+    }
+    bytes = {0x10, (uint8_t)payload.size()};
+    bytes.insert(bytes.end(), payload.begin(), payload.begin() + 6);
+    uds_frame(bytes);
+    uint8_t sequence = 1;
+    for (size_t i = 6; i < payload.size(); i += 7) {
+      bytes = {(uint8_t)(0x20 | sequence++)};
+      bytes.insert(bytes.end(), payload.begin() + i, payload.begin() + std::min(i + 7, payload.size()));
+      uds_frame(bytes);
+    }
+  }
+
+  void reply(int delay_ms, std::vector<uint8_t> payload) { replies.push_back({ms + delay_ms, payload}); }
+
+  void handle_request() {
+    const auto& r = request;
+    const int64_t right_s = START_OF_DAY_S + ms / 1000;
+    if (r[0] == 0x10) {
+      locked = needs_unlock;
+      reply(30, {0x50, r[1], 0x00, 0x32, 0x01, 0xF4});
+    } else if (r[0] == 0x27 && r[1] == 1) {
+      reply(50, {0x67, 0x01, 0x12, 0x34, 0x56, 0x78});
+    } else if (r[0] == 0x27) {
+      const uint8_t seed[] = {0x12, 0x34, 0x56, 0x78};
+      uint8_t key[8];
+      battery->security_access_key(1, seed, sizeof(seed), key);
+      if (accept_key && memcmp(key, &r[2], 4) == 0) {
+        locked = false;
+        reply(50, {0x67, 0x02});
+      } else {
+        reply(50, {0x7F, 0x27, 0x35});
+      }
+    } else if (r[0] == 0x22 && r[1] == 0xB0 && r[2] == 0x6D) {
+      clock_reads++;
+      const int64_t t = right_s + clock_offset + (glitch_all ? clock_reads * 3600 : 0);
+      std::vector<uint8_t> payload = {
+          0x62, 0xB0, 0x6D, 26, 10, 22, (uint8_t)(t / 3600), (uint8_t)(t / 60 % 60), (uint8_t)(t % 60)};
+      if (clock_reads == glitch_read) {
+        payload[3] = 0;
+        payload[4] = 1;
+        payload[5] = 1;
+        if (glitch_zero) {
+          std::fill(payload.begin() + 3, payload.end(), 0);
+        }
+      }
+      reply(30, payload);
+    } else if (r[0] == 0x22) {
+      reply(20, {0x7F, 0x22, 0x31});
+    } else if (r[0] == 0x2E && locked) {
+      reply(30, {0x7F, 0x2E, 0x33});
+    } else if (r[0] == 0x2E && r[1] == 0xB0 && r[2] == 0x6D) {
+      if (!answer_clock_write) {
+        return;
+      }
+      if (refuse_write_from != 0 && (int)clock_writes.size() + 1 >= refuse_write_from) {
+        reply(30, {0x7F, 0x2E, refuse_nrc});
+        return;
+      }
+      int64_t t = r[6] * 3600 + r[7] * 60 + r[8];
+      EXPECT_EQ(r[3], 26);
+      EXPECT_EQ(r[4], 10);
+      EXPECT_EQ(r[5], 22);
+      clock_offset = t - right_s;
+      clock_writes.push_back(clock_offset);
+      written_closed.push_back(battery->contactorState == CS::CLOSED);
+      reply(30, {0x7F, 0x2E, 0x78});
+      reply(1400, {0x6E, 0xB0, 0x6D});
+    } else if (r[0] == 0x2E) {
+      relearns++;
+      reply(30, {0x7F, 0x2E, 0x78});
+      reply(1400, {0x6E, r[1], r[2]});
+    }
+  }
+
+  void take_uds_requests() {
+    for (const auto& frame : std::vector<CAN_frame>(get_transmitted_frames())) {
+      if (frame.ID != 0x7E5) {
+        continue;
+      }
+      const uint8_t* d = frame.data.u8;
+      if ((d[0] >> 4) == 0) {
+        request.assign(d + 1, d + 1 + d[0]);
+        handle_request();
+      } else if ((d[0] >> 4) == 1) {
+        request.assign(d + 2, d + 8);
+        request_len = d[1];
+        uds_frame({0x30, 0x00, 0x00});
+      } else if ((d[0] >> 4) == 2) {
+        for (int i = 1; i < 8 && request.size() < request_len; i++) {
+          request.push_back(d[i]);
+        }
+        if (request.size() >= request_len) {
+          handle_request();
+        }
+      }
+    }
+    clear_transmitted_frames();
+  }
+
+  // Has the pack's contactors closed: not from the shutdown's open request on,
+  // and not before we close again.
+  bool pack_closed() const {
+    const CS state = battery->contactorState;
+    return state == CS::CLOSED || state == CS::CLOSING || state == CS::WAITING_FOR_PACK ||
+           (state == CS::SHUTTING_DOWN && battery->shutdown_phase == TestableMg4Battery::ShutdownPhase::HOLD);
+  }
+
+  void run_s(int seconds) {
+    for (int i = 0; i < seconds * 100; i++) {
+      if (ms % 200 == 0 && battery->contactorState != CS::SLEEPING) {
+        send_12c(max_mV, min_mV, current_dA, 3500);
+        send_15b_fd(pack_closed() ? 7 : 3, 990);
+      }
+      if (ms % 1000 == 0) {
+        battery->bms_pn = TestableMg4Battery::NM_PN_DEFAULT;
+        battery->bms_pn_received = true;
+        battery->bms_12v_dV = 135;
+        battery->update_values();
+        datalayer.battery.status.temperature_min_dC = 250;
+        datalayer.battery.status.temperature_max_dC = 250;
+      }
+      step_10ms(1);
+      ms += 10;
+      was_open |= !pack_closed();
+      take_uds_requests();
+      while (!replies.empty() && replies.front().due_ms <= ms) {
+        const auto payload = replies.front().payload;
+        replies.pop_front();
+        uds_send(payload);
+      }
+    }
+  }
+
+  void set_bms_spread(uint32_t max_pct, uint32_t min_pct) {
+    battery->bal_page_seen[0] = true;
+    battery->bal_page[0][1]++;
+    battery->bal_page[0][2] = max_pct;
+    battery->bal_page[0][3] = min_pct;
+  }
+
+  // A closed, rested pack with every start condition met within seconds.
+  void ready_pack() {
+    identify_as_51kwh_lfp();
+    send_12c(max_mV, min_mV, 0, 3500);
+    send_15b_fd(7, 990);
+    step_10ms(3);
+    ASSERT_EQ(battery->contactorState, CS::CLOSED);
+    clear_transmitted_frames();
+    set_bms_spread(99, 97);
+    battery->qb_test.idle_s = 3;
+    battery->qb_test.settle_s = 3;
+    battery->qb_test.interval_s = 3600;
+    battery->qb_test.skip_sweep = true;
+    user_selected_mg4_quick_balance = true;
+  }
+
+  void expect_page(const char* text) {
+    const std::string html = info_html();
+    EXPECT_NE(html.find(text), std::string::npos) << text << "\n" << html;
+  }
+
+  // Ended without the contactors ever having opened.
+  void expect_stopped_closed(const char* reason) {
+    EXPECT_FALSE(was_open);
+    EXPECT_EQ(battery->contactorState, CS::CLOSED);
+    EXPECT_TRUE(battery->qb_attempted);
+    EXPECT_EQ(battery->bal_cycle, TestableMg4Battery::BalCycle::OFF);
+    EXPECT_NE(std::string(battery->qb_result).find(reason), std::string::npos) << battery->qb_result;
+    EXPECT_FALSE(battery->clock_moved);
+  }
+};
+
+TEST_F(Mg4QuickBalanceTest, OpensMovesTheClockBalancesAndPutsItBack) {
+  ready_pack();
+  run_s(45);
+  // Tested unchanged while closed, then moved while open.
+  ASSERT_EQ(clock_writes.size(), 2u);
+  EXPECT_TRUE(written_closed[0]);
+  EXPECT_NEAR(clock_writes[0], 0, 2);
+  EXPECT_FALSE(written_closed[1]);
+  EXPECT_NEAR(clock_writes[1], STEP_S, 2);
+  EXPECT_EQ(relearns, 0);
+  EXPECT_TRUE(battery->clock_moved);
+
+  for (int i = 0; i < 60 && battery->qb_step != Step::CHECK; i++) {
+    run_s(1);
+  }
+  ASSERT_EQ(battery->qb_step, Step::CHECK);
+  run_s(10);
+  EXPECT_EQ(battery->contactorState, CS::CLOSED);
+  battery->bal_page[5][0] = 2430;
+  battery->bal_page[5][1] = 1;
+  battery->bal_page_seen[5] = true;
+  battery->bal_running = true;
+  run_s(15);
+  EXPECT_NE(std::string(battery->qb_result).find("balancing running"), std::string::npos) << battery->qb_result;
+  ASSERT_EQ(clock_writes.size(), 3u);
+  EXPECT_NEAR(clock_writes[2], 0, 2);
+  EXPECT_FALSE(battery->clock_moved);
+  EXPECT_EQ(battery->contactorState, CS::CLOSED);
+  expect_page("no re-learn, 3 clock reads (0 disagreed), clock +40 min, BMS counted 2430s of sleep<br>");
+}
+
+TEST_F(Mg4QuickBalanceTest, UnlocksTheBms) {
+  needs_unlock = true;
+  ready_pack();
+  run_s(45);
+  ASSERT_EQ(clock_writes.size(), 2u);
+  EXPECT_NEAR(clock_writes[1], STEP_S, 2);
+  EXPECT_TRUE(battery->clock_moved);
+}
+
+TEST_F(Mg4QuickBalanceTest, StaysClosedIfTheBmsRefusesTheClock) {
+  needs_unlock = true;
+  accept_key = false;
+  ready_pack();
+  run_s(60);
+  EXPECT_TRUE(clock_writes.empty());
+  expect_stopped_closed("write refused (NRC 33)");
+  EXPECT_TRUE(battery->clock_refused);
+  // Not even after the interval.
+  battery->qb_test.interval_s = 1;
+  run_s(60);
+  EXPECT_FALSE(was_open);
+  EXPECT_EQ(battery->qb_step, Step::IDLE);
+}
+
+TEST_F(Mg4QuickBalanceTest, BusyBmsMayBeTriedAgain) {
+  refuse_write_from = 1;
+  ready_pack();
+  run_s(45);
+  expect_stopped_closed("write refused (NRC 22)");
+  EXPECT_FALSE(battery->clock_refused);
+  refuse_write_from = 0;
+  battery->qb_test.interval_s = 1;
+  run_s(45);
+  EXPECT_TRUE(was_open);
+}
+
+TEST_F(Mg4QuickBalanceTest, StaysClosedWithoutAnAnswerToTheClockWrite) {
+  answer_clock_write = false;
+  ready_pack();
+  run_s(60);
+  expect_stopped_closed("no response from the BMS to the clock write");
+}
+
+TEST_F(Mg4QuickBalanceTest, ClosesAgainIfOnlyTheMoveIsRefused) {
+  refuse_write_from = 2;
+  ready_pack();
+  run_s(60);
+  EXPECT_TRUE(was_open);
+  EXPECT_EQ(battery->contactorState, CS::CLOSED);
+  EXPECT_EQ(clock_writes.size(), 1u);
+  EXPECT_FALSE(battery->clock_moved);
+  EXPECT_EQ(battery->bal_cycle, TestableMg4Battery::BalCycle::OFF);
+}
+
+TEST_F(Mg4QuickBalanceTest, GlitchedClockReadIsNotUsed) {
+  glitch_read = 2;
+  ready_pack();
+  run_s(75);
+  EXPECT_GE(clock_reads, 5);  // three that agree, after the glitch
+  ASSERT_GE(clock_writes.size(), 2u);
+  EXPECT_NEAR(clock_writes[0], 0, 2);
+  EXPECT_NEAR(clock_writes[1], STEP_S, 2);
+}
+
+TEST_F(Mg4QuickBalanceTest, AllZeroClockReadIsNotUsed) {
+  glitch_zero = true;
+  for (int read = 1; read <= 3; read++) {
+    SCOPED_TRACE(read);
+    TearDown();
+    SetUp();
+    replies.clear();
+    clock_writes.clear();
+    clock_offset = 0;
+    clock_reads = 0;
+    was_open = false;
+    ms = 0;
+    glitch_read = read;
+    ready_pack();
+    run_s(75);
+    EXPECT_EQ(clock_reads, read + 3);
+    ASSERT_GE(clock_writes.size(), 2u) << battery->qb_result;
+    EXPECT_NEAR(clock_writes[0], 0, 2);
+    EXPECT_NEAR(clock_writes[1], STEP_S, 2);
+  }
+}
+
+TEST_F(Mg4QuickBalanceTest, StaysClosedIfTheClockIsNeverSteady) {
+  glitch_all = true;
+  ready_pack();
+  run_s(200);
+  expect_stopped_closed("BMS clock not steady");
+  EXPECT_TRUE(clock_writes.empty());
+}
+
+TEST_F(Mg4QuickBalanceTest, RelearnsFirstIfTheBmsSeesNoSpread) {
+  ready_pack();
+  set_bms_spread(99, 99);
+  run_s(20);
+  EXPECT_EQ(relearns, 1);
+  EXPECT_EQ(battery->qb_step, Step::WAIT_SPREAD);
+  EXPECT_EQ(clock_reads, 0);
+  set_bms_spread(99, 97);
+  run_s(45);
+  EXPECT_TRUE(was_open);
+  EXPECT_EQ(clock_writes.size(), 2u);
+}
+
+TEST_F(Mg4QuickBalanceTest, StaysClosedIfTheRelearnShowsNoSpread) {
+  ready_pack();
+  set_bms_spread(99, 99);
+  run_s(20);
+  set_bms_spread(99, 99);
+  run_s(6 * 60);
+  expect_stopped_closed("cell SoC spread still 0%");
+  EXPECT_EQ(clock_reads, 0);
+}
+
+TEST_F(Mg4QuickBalanceTest, WaitsForRestUnder1A) {
+  current_dA = 15;
+  ready_pack();
+  run_s(30);
+  EXPECT_FALSE(battery->qb_attempted);  // waits, and doesn't use up the interval
+  current_dA = 9;
+  run_s(10);
+  EXPECT_TRUE(battery->qb_attempted);
+}
+
+TEST_F(Mg4QuickBalanceTest, StopsIfThePackIsNoLongerAtRest) {
+  ready_pack();
+  run_s(10);
+  ASSERT_EQ(battery->qb_step, Step::READ_CLOCK);
+  current_dA = -50;
+  run_s(1);
+  expect_stopped_closed("pack no longer at rest");
+}
+
+TEST_F(Mg4QuickBalanceTest, RestIs30MinutesByDefault) {
+  ready_pack();
+  battery->qb_test.idle_s = 0;
+  battery->qb_test.settle_s = 0;
+  run_s(29 * 60);
+  EXPECT_FALSE(battery->qb_attempted);
+  run_s(2 * 60);
+  EXPECT_TRUE(battery->qb_attempted);
+}
+
+TEST_F(Mg4QuickBalanceTest, OffByDefault) {
+  ready_pack();
+  user_selected_mg4_quick_balance = false;
+  run_s(30);
+  EXPECT_FALSE(battery->qb_attempted);
+  // The conditions are still shown.
+  expect_page("Off (see Settings), would start when all of these hold:<br>&#10003; contactors closed");
+  expect_page("&#10003; closed and under 1 A for 0 min, needs 0 (now 0.0 A, longest 0 min)");
+}
+
+TEST_F(Mg4QuickBalanceTest, PageShowsWhatEndedTheRest) {
+  ready_pack();
+  battery->qb_test.idle_s = 0;
+  run_s(12 * 60 + 30);
+  current_dA = -123;
+  run_s(1);
+  current_dA = -4;
+  run_s(3 * 60 + 5);
+  expect_page(
+      "&#10007; closed and under 1 A for 3 min, needs 30 (now -0.4 A, longest 12 min, last ended by -12.3 A)<br>");
+  // While running
+  battery->qb_test.idle_s = 3;
+  run_s(3);
+  expect_page("Running: reading the BMS clock (1 so far, last 1 of 3 needed agree), for ");
+}
+
+TEST_F(Mg4QuickBalanceTest, NeedsAHighTopCellAndALowEnoughBottomCell) {
+  max_mV = TestableMg4Battery::QB_TOP_CELL_MV - 1;
+  min_mV = 3345;
+  ready_pack();
+  run_s(10);
+  EXPECT_FALSE(battery->qb_attempted) << "top cell too low";
+  max_mV = TestableMg4Battery::QB_TOP_CELL_MV;
+  min_mV = 3348;
+  run_s(10);
+  EXPECT_FALSE(battery->qb_attempted) << "spread too small";
+  min_mV = 3341;
+  run_s(10);
+  EXPECT_FALSE(battery->qb_attempted) << "bottom cell on the plateau";
+  min_mV = 3347;
+  run_s(10);
+  EXPECT_TRUE(battery->qb_attempted);
+}
+
+// The limit for the lowest cell against the BMS's own OCV table points.
+TEST(Mg4QuickBalanceMathTest, LowCellLimitIsA1Point5PercentSpread) {
+  const auto soc = [](double mV) {
+    return mV <= 3342.0  ? 97.0
+           : mV < 3361.6 ? 97.0 + (mV - 3342.0) / 9.8
+           : mV < 3419.3 ? 99.0 + (mV - 3361.6) / 57.7
+                         : 100.0;
+  };
+  for (int max_mV = TestableMg4Battery::QB_TOP_CELL_MV; max_mV < 3650; max_mV++) {
+    const int limit = TestableMg4Battery::qb_low_cell_max_mV(max_mV);
+    EXPECT_GE(soc(max_mV) - soc(limit), 1.49) << max_mV;
+    EXPECT_LT(soc(max_mV) - soc(limit + 1), 1.51) << max_mV;
+  }
+}
+
+TEST(Mg4QuickBalanceMathTest, ClockBytesRoundTrip) {
+  const uint8_t dates[][6] = {{0, 1, 1, 0, 0, 0},      {24, 2, 29, 23, 59, 59}, {24, 12, 31, 23, 59, 59},
+                              {25, 1, 1, 0, 0, 0},     {26, 2, 28, 12, 30, 0},  {26, 3, 1, 0, 0, 1},
+                              {26, 12, 31, 23, 45, 0}, {99, 12, 31, 23, 59, 59}};
+  for (const auto& date : dates) {
+    int64_t seconds = -1;
+    uint8_t bytes[6];
+    ASSERT_TRUE(TestableMg4Battery::bms_clock_decode(date, &seconds));
+    TestableMg4Battery::bms_clock_encode(seconds, bytes);
+    EXPECT_EQ(memcmp(bytes, date, sizeof(bytes)), 0) << (int)date[0] << "-" << (int)date[1] << "-" << (int)date[2];
+  }
+  // Across midnight and the end of the year.
+  int64_t seconds = 0;
+  uint8_t bytes[6];
+  const uint8_t late[] = {26, 12, 31, 23, 45, 0};
+  const uint8_t moved[] = {27, 1, 1, 0, 25, 0};
+  ASSERT_TRUE(TestableMg4Battery::bms_clock_decode(late, &seconds));
+  TestableMg4Battery::bms_clock_encode(seconds + 40 * 60, bytes);
+  EXPECT_EQ(memcmp(bytes, moved, sizeof(bytes)), 0);
+
+  const uint8_t bad[][6] = {{0, 0, 0, 0, 0, 0}, {26, 2, 29, 0, 0, 0}, {26, 13, 1, 0, 0, 0}, {26, 1, 1, 24, 0, 0}};
+  for (const auto& date : bad) {
+    EXPECT_FALSE(TestableMg4Battery::bms_clock_decode(date, &seconds));
+  }
+}

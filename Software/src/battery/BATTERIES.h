@@ -51,6 +51,8 @@ extern bool user_selected_use_estimated_charge_limits;
 extern bool user_selected_LEAF_interlock_mandatory;
 extern uint8_t user_selected_LEAF_chg_sta_rq[3];
 extern bool user_selected_LEAF_auto_current_offset;
+extern bool user_selected_mg4_quick_balance;
+extern uint16_t user_selected_mg4_quick_balance_interval_h;
 extern bool user_selected_tesla_digital_HVIL;
 extern bool user_selected_volvo_inspection_mode;
 #ifndef SMALL_FLASH_DEVICE

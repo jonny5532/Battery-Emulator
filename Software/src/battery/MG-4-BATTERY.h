@@ -50,8 +50,9 @@ class Mg4Battery : public UdsCanBattery {
   };
 
   // Balance cycle phase: OFF, or SLEEP (shutting down, asleep or waking) and
-  // HOLD (awake in BAL_HOLD while the BMS balances).
-  enum class BalCycle { OFF, SLEEP, HOLD };
+  // HOLD (awake in BAL_HOLD while the BMS balances). QUICK is the automatic
+  // short-opening variant, whose steps are in QbStep.
+  enum class BalCycle { OFF, SLEEP, HOLD, QUICK };
 
   // Steps of SHUTTING_DOWN, as captured from the car (see SHUTDOWN_HOLD_T).
   enum class ShutdownPhase {
@@ -203,6 +204,166 @@ class Mg4Battery : public UdsCanBattery {
   const char* bal_inhibit_hint() const;
   void render_bal_cycle_html(String& html);
 
+  // ---- Quick balance (automatic, off by default) ----
+  // Gets the BMS to plan balancing with the contactors open for ~30s instead
+  // of 35 min. The BMS's sleep time is its RTC at the wake minus a time it
+  // last stored when the contactors opened, so moving the RTC forward right
+  // after they open makes a sleep of seconds count as a long one. The rest
+  // the BMS wants is real, but happens beforehand with the contactors closed:
+  // cell targets are sized from the cell voltages at the wake, so the idle
+  // time is QB_REST_S.
+  // Steps: all of QbCond hold -> re-learn the per-cell SoCs if the BMS's own
+  // spread is small, read the RTC and write it back unchanged (all still
+  // closed) -> graceful shutdown -> in OPEN_HOLD, RTC +QB_CLOCK_STEP_S -> silent
+  // until the BMS sleeps -> wake and close through the normal path -> check the BMS accepted the sleep and balances -> RTC
+  // back. See PLAN-quick-balance.md in the emulator repo.
+  enum class QbStep : uint8_t {
+    IDLE,         // waiting for the start conditions
+    RELEARN,      // B094 re-learn running
+    WAIT_SPREAD,  // waiting for 0xB0E5 page 1 to show the spread
+    READ_CLOCK,   // reading the BMS clock until QB_CLOCK_AGREEING reads in a row agree
+    TEST_CLOCK,   // writing it back unchanged, to find out if the BMS allows it
+    OPENING,      // SHUTTING_DOWN, including the clock write
+    ASLEEP,       // SLEEPING and WAKING
+    CHECK,        // closing or closed: is the BMS balancing?
+  };
+  // Start conditions, in the order they are reported.
+  enum QbCond : uint8_t {
+    QB_READY,     // LFP, identified, closed in drive mode, nothing else going on
+    QB_INTERVAL,  // long enough since the last attempt
+    QB_TOP_CELL,
+    QB_LOW_CELL,
+    QB_SPREAD,
+    QB_NO_PLAN,  // no balancing minutes left from an earlier plan
+    QB_SUPPLY,
+    QB_TEMP,
+    QB_PAGE1,  // the BMS's own per-cell SoCs are known
+    QB_SETTLED,
+    QB_REST,
+    QB_COND_COUNT,
+  };
+  // Real rest before the opening, so the cell voltages have settled. The BMS
+  // can't check it: moving its clock satisfies its own 30 min limit.
+  static constexpr uint32_t QB_REST_S = 30 * 60;
+  static constexpr uint16_t QB_TOP_CELL_MV = 3365;  // BAL_TOP_CELL_MV plus a margin
+  static constexpr uint32_t QB_SETTLE_S = 10 * 60;
+  static constexpr uint16_t QB_SETTLE_MV = 2;
+  static constexpr int32_t QB_MIN_TEMP_DC = 50;  // the OCV table is for 25 C
+  static constexpr int32_t QB_MAX_TEMP_DC = 450;
+  static constexpr uint32_t QB_RELEARN_BELOW_PCT = 2;  // re-learn if the BMS's whole-% spread is below this
+  static constexpr unsigned long QB_RELEARN_MAX_MS = 60UL * 1000;
+  static constexpr unsigned long QB_SPREAD_MAX_MS = 6UL * 60 * 1000;  // page 1 is refreshed every ~5 min
+  static constexpr int32_t QB_CLOCK_STEP_S = 40 * 60;
+  static constexpr uint32_t QB_SLEEP_ACCEPT_S = 30 * 60;
+  static constexpr unsigned long QB_CLOCK_TIMEOUT_MS = 5000;
+  static constexpr unsigned long QB_CLOCK_READ_GAP_MS = 10000;
+  static constexpr uint8_t QB_CLOCK_AGREEING = 3;
+  static constexpr uint8_t QB_CLOCK_READS_MAX = 12;
+  static constexpr unsigned long QB_CLOCK_READ_MAX_MS = 3UL * 60 * 1000;
+  static constexpr int64_t QB_CLOCK_AGREE_S = 2;
+  static constexpr unsigned long QB_CLOCK_TEST_MAX_MS = 30UL * 1000;
+  static constexpr uint32_t QB_RELEASE_T = 20;         // 10ms ticks of 0x169 without the keep-awake bits
+  static constexpr unsigned long QB_SLEEP_MS = 10000;  // from the BMS's last frame to our wake
+  static constexpr unsigned long QB_SILENCE_TIMEOUT_MS = 60UL * 1000;
+  static constexpr unsigned long QB_CHECK_MAX_MS = 10UL * 60 * 1000;
+  static constexpr unsigned long QB_LOG_MIN_MS = 60UL * 1000;
+  // Shortened times for the emulator harness and tests, 0 = the real ones.
+  // Nothing in Battery-Emulator sets these.
+  struct QbTestTimes {
+    uint32_t idle_s = 0;
+    uint32_t settle_s = 0;
+    uint32_t interval_s = 0;
+    bool skip_sweep = false;  // don't wait for a full 0x689 sweep (~3.5 min)
+  };
+  QbTestTimes qb_test;
+
+  QbStep qb_step = QbStep::IDLE;
+  unsigned long qb_step_ms = 0;  // when the step began
+  bool qb_resting = false;       // qb_rest_ms is set
+  unsigned long qb_rest_ms = 0;  // when the current uninterrupted rest began
+  // For the info page: the longest rest since startup, and what ended the last
+  // one (nullptr = the current, qb_rest_end_dA).
+  uint32_t qb_rest_best_s = 0;
+  bool qb_rest_ended = false;
+  const char* qb_rest_end_why = nullptr;
+  int16_t qb_rest_end_dA = 0;
+  uint16_t qb_settle_mV = 0;  // highest cell, and since when it stayed within QB_SETTLE_MV
+  unsigned long qb_settle_ms = 0;
+  bool qb_attempted = false;  // an attempt was made within the minimum interval
+  unsigned long qb_attempt_ms = 0;
+  uint32_t qb_page1_counter = 0;  // snapshot counter when the re-learn was started
+  bool qb_release = false;        // 0x169 without the keep-awake bits
+  uint32_t qb_release_tick = 0;
+  uint8_t qb_clock_reads = 0;
+  uint8_t qb_clock_agreed = 0;   // reads in a row that agree
+  unsigned long qb_open_ms = 0;  // when the pack reported open (0 = not)
+  unsigned long qb_open_for_ms = 0;
+  unsigned long qb_last_eval_ms = 0;
+  uint8_t qb_logged = 0xFF;  // the blocking condition last logged
+  unsigned long qb_logged_ms = 0;
+  char qb_result[128] = {0};
+  // Details of the last run, for the info page.
+  unsigned long qb_end_ms = 0;
+  bool qb_relearned = false;
+  bool qb_moved = false;           // the clock move was accepted
+  uint8_t qb_clock_disagreed = 0;  // reads that don't fit the one before; a glitch counts twice
+  uint32_t qb_slept_s = 0;         // sleep the BMS counted
+
+  // Highest value for the lowest cell that still leaves a 1.5 % SoC spread
+  // (0.5 % above the BMS's own limit) below a highest cell of max_mV. The top of
+  // the BMS's 25 C OCV table is 97 % at 3342.0 mV, 99 % at 3361.6 mV and 100 % from
+  // 3419.3 mV; this line follows it to within 1 mV from QB_TOP_CELL_MV up.
+  static int qb_low_cell_max_mV(int max_mV) { return 3347 + ((max_mV < 3419 ? max_mV : 3419) - 3362) / 6; }
+  uint32_t qb_idle_needed_s() const;
+  uint32_t qb_interval_needed_s() const;
+  uint32_t bms_cell_soc_spread_pct() const;
+  bool qb_condition(uint8_t cond, unsigned long now_ms, char* text, size_t size) const;
+  void qb_track_rest(unsigned long now_ms);
+  void qb_set_step(QbStep step, unsigned long now_ms);
+  void qb_start(unsigned long now_ms);
+  void qb_read_clock(unsigned long now_ms);
+  void qb_open(unsigned long now_ms);
+  void qb_check(unsigned long now_ms);
+  void qb_tick(unsigned long now_ms);
+  bool qb_open_hold_done(uint32_t t);
+  void render_quick_balance_html(String& html);
+  static constexpr uint32_t QUICK_BALANCE_HTML_BUDGET = 1536;
+
+  // ---- BMS clock (DID 0xB06D) ----
+  // Six plain binary bytes, YY MM DD hh mm ss. Read in any session, written
+  // in the extended session with security access. Now and then a read gives
+  // the date as 2000-01-01 for a moment, with the right time of day, or
+  // as all zeros (seen for ~1s at a time, every 5-40s, in the emulated
+  // firmware), so a single read is never trusted.
+  enum class BmsClock : uint8_t { IDLE, RUNNING, DONE, FAILED };
+  enum class ClockJob : uint8_t { READ, TEST, MOVE, RESTORE };
+  static constexpr uint16_t CLOCK_DID = 0xB06D;
+  static constexpr uint16_t CLOCK_TIMEOUT = 10;        // per message, 100ms ticks
+  static constexpr uint16_t CLOCK_WRITE_TIMEOUT = 30;  // per 78 (response pending), answered ~1.4s later
+  static constexpr uint8_t CLOCK_RESTORE_TRIES = 3;
+  static constexpr unsigned long CLOCK_RESTORE_RETRY_MS = 60UL * 1000;
+  static constexpr int64_t CLOCK_TOLERANCE_S = 5 * 60;
+  BmsClock clock_state = BmsClock::IDLE;
+  ClockJob clock_job = ClockJob::READ;
+  bool clock_refused = false;  // the BMS refused to have its clock moved: don't open again for nothing
+  // The clock was, or may have been, moved.
+  bool clock_moved = false;
+  // The latest read, and the one (before any move) that is taken as right.
+  int64_t clock_read_s = 0;
+  unsigned long clock_read_ms = 0;
+  int64_t clock_ref_s = 0;
+  unsigned long clock_ref_ms = 0;
+  uint8_t clock_tries = 0;
+  unsigned long clock_try_ms = 0;
+  char clock_result[80] = {0};
+
+  static bool bms_clock_decode(const uint8_t* b, int64_t* seconds);
+  static void bms_clock_encode(int64_t seconds, uint8_t* b);
+  bool clock_begin(ClockJob job);
+  void clock_finish(bool ok, const char* fmt, ...);
+  void clock_sequence_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len);
+  void clock_restore_tick(unsigned long now_ms);
+
   // ---- Per-cell SoC re-learn (DID 0xB094) ----
   // The BMS keeps each cell's SoC as the pack SoC plus a stored offset and
   // never re-learns it from voltages by itself, so an imbalance can sit below
@@ -220,6 +381,10 @@ class Mg4Battery : public UdsCanBattery {
     RELEARN_START = 1,
     RELEARN_SESSION,  // 10 03
     RELEARN_WRITE,    // 2E B0 94 01 00, or 2E B0 46 <SoC> (see start_soc_write)
+    CLOCK_START,      // BMS clock, see BmsClock
+    CLOCK_SESSION,    // 10 03
+    CLOCK_READ,       // 22 B0 6D
+    CLOCK_WRITE,      // 2E B0 6D YY MM DD hh mm ss
   };
   enum class Relearn : uint8_t { IDLE, RUNNING, DONE, FAILED };
   static constexpr uint16_t RELEARN_DID = 0xB094;

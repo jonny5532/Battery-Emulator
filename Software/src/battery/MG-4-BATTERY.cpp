@@ -782,7 +782,7 @@ void Mg4Battery::socfix_tick() {
     return;
   }
   if (cell_voltage_freshness <= 0 || soc_freshness <= 0 || temp_freshness <= 0 ||
-      contactorState != ContactorState::CLOSED || !pack_contactors.isClosed()) {
+      contactorState != ContactorState::CLOSED || !pack_contactors.isClosed() || bal_cycle == BalCycle::QUICK) {
     socfix_high_charge_s = 0;
     socfix_high_rest_s = 0;
     socfix_empty_s = 0;
@@ -1627,6 +1627,9 @@ void Mg4Battery::update_047_08a() {
 // and CRC, sent every 20ms alongside 0x047/0x08A.
 void Mg4Battery::update_169() {
   uint8_t* f = MG4_169_FD.data.u8;
+  // Bits 7-6 keep the BMS awake: firmware 43A12430R9 remembers the last value
+  // it received, so with 0x88 it never sleeps once we go silent (emulated).
+  f[7] = qb_release ? 0x08 : 0x88;
   f[5] = cnt169;
   f[4] = mg4_crc8(&f[5]);
   cnt169 = (cnt169 + 1) % 15;
@@ -1865,9 +1868,9 @@ void Mg4Battery::sleep_tick(unsigned long currentMillis) {
     } else {
       logging.printf("[MG4] BMS silent again, %lus into sleep\n", (currentMillis - sleep_start_ms) / 1000);
     }
-    if (bal_cycle == BalCycle::SLEEP) {
+    if (bal_cycle == BalCycle::SLEEP || bal_cycle == BalCycle::QUICK) {
       // Counted from the last frame heard, when the BMS shut down.
-      bal_wake_at_ms = sleep_last_rx_ms + BAL_CYCLE_SLEEP_MS;
+      bal_wake_at_ms = sleep_last_rx_ms + (bal_cycle == BalCycle::QUICK ? QB_SLEEP_MS : BAL_CYCLE_SLEEP_MS);
       bal_wake_armed = true;
       logging.printf("[MG4] Balance cycle: waking in %lus\n", (bal_wake_at_ms - currentMillis) / 1000);
     }
@@ -1906,7 +1909,7 @@ void Mg4Battery::contactor_state_tick(unsigned long currentMillis) {
       begin_shutdown();
     }
   }
-  if (wake_requested && bal_cycle == BalCycle::SLEEP) {
+  if (wake_requested && (bal_cycle == BalCycle::SLEEP || (bal_cycle == BalCycle::QUICK && is_sleeping()))) {
     end_bal_cycle("cancelled by Wake");
   }
   if (wake_requested && contactorState != ContactorState::SHUTTING_DOWN && contactorState != ContactorState::SLEEPING) {
@@ -2110,6 +2113,9 @@ void Mg4Battery::contactor_state_tick(unsigned long currentMillis) {
           }
           break;
         case ShutdownPhase::OPEN_HOLD:
+          if (bal_cycle == BalCycle::QUICK && !qb_open_hold_done(t)) {
+            break;  // clock not written yet, or the shutdown was abandoned
+          }
           if (t >= SHUTDOWN_OPEN_HOLD_T) {
             logging.printf("[MG4] Sleeping, all transmission stopped\n");
             sleep_start_ms = currentMillis;
@@ -2132,13 +2138,15 @@ void Mg4Battery::contactor_state_tick(unsigned long currentMillis) {
       // Silent: transmit_can() sends nothing, and faults are ignored since the
       // pack is already open. The user's wake, or a balance cycle's timer, ends
       // this.
-      if (bal_cycle == BalCycle::SLEEP) {
+      if (bal_cycle == BalCycle::SLEEP || bal_cycle == BalCycle::QUICK) {
+        const unsigned long silence_timeout_ms =
+            bal_cycle == BalCycle::QUICK ? QB_SILENCE_TIMEOUT_MS : BAL_SILENCE_TIMEOUT_MS;
         if (bal_wake_armed && (long)(currentMillis - bal_wake_at_ms) >= 0) {
           logging.printf("[MG4] Balance cycle: sleep done, waking\n");
           wake_requested = true;
-        } else if (!sleep_bms_silent && currentMillis - bal_noisy_since_ms >= BAL_SILENCE_TIMEOUT_MS) {
+        } else if (!sleep_bms_silent && currentMillis - bal_noisy_since_ms >= silence_timeout_ms) {
           // Its RTC sleep would not be valid anyway: back to normal operation.
-          end_bal_cycle("BMS did not sleep (still talking after %lus)", BAL_SILENCE_TIMEOUT_MS / 1000);
+          end_bal_cycle("BMS did not sleep (still talking after %lus)", silence_timeout_ms / 1000);
           wake_requested = true;
         }
       }
@@ -2213,6 +2221,17 @@ void Mg4Battery::start_bal_cycle() {
 void Mg4Battery::end_bal_cycle(const char* fmt, ...) {
   va_list args;
   va_start(args, fmt);
+  if (bal_cycle == BalCycle::QUICK) {
+    vsnprintf(qb_result, sizeof(qb_result), fmt, args);
+    va_end(args);
+    logging.printf("[MG4] Quick balance ended: %s\n", qb_result);
+    qb_end_ms = last_tick_ms;
+    bal_cycle = BalCycle::OFF;
+    bal_wake_armed = false;
+    qb_step = QbStep::IDLE;
+    qb_release = false;
+    return;
+  }
   vsnprintf(bal_cycle_result, sizeof(bal_cycle_result), fmt, args);
   va_end(args);
   logging.printf("[MG4] Balance cycle ended: %s\n", bal_cycle_result);
@@ -2327,6 +2346,685 @@ const char* Mg4Battery::bal_inhibit_hint() const {
   return "unknown (AFE temperature?)";
 }
 
+// ---- Quick balance ----
+
+uint32_t Mg4Battery::qb_idle_needed_s() const {
+  return qb_test.idle_s != 0 ? qb_test.idle_s : QB_REST_S;
+}
+
+uint32_t Mg4Battery::qb_interval_needed_s() const {
+  if (qb_test.interval_s != 0) {
+    return qb_test.interval_s;
+  }
+  const uint32_t h = user_selected_mg4_quick_balance_interval_h;
+  return (h < 1 ? 1 : (h > 720 ? 720 : h)) * 3600;
+}
+
+// The BMS's own per-cell SoC spread in whole % (0xB0E5 page 1).
+uint32_t Mg4Battery::bms_cell_soc_spread_pct() const {
+  const uint32_t* w = bal_page[BAL_CELL_SOC_PAGE - 1];
+  return bal_page_seen[BAL_CELL_SOC_PAGE - 1] && w[2] > w[3] ? w[2] - w[3] : 0;
+}
+
+// One start condition: whether it holds, and a line about it for the info
+// page and the log.
+bool Mg4Battery::qb_condition(uint8_t cond, unsigned long now_ms, char* text, size_t size) const {
+  const auto& st = datalayer.battery.status;
+  const unsigned max_mV = st.cell_max_voltage_mV;
+  const unsigned min_mV = st.cell_min_voltage_mV;
+  const bool cells_fresh = cell_voltage_freshness > 0;
+  switch (cond) {
+    case QB_READY: {
+      const char* why = nullptr;
+      if (!batteryIdentified || datalayer.battery.info.chemistry != battery_chemistry_enum::LFP) {
+        why = "needs an identified LFP pack";
+      } else if (datalayer.system.status.system_status == FAULT || datalayer.system.info.equipment_stop_active) {
+        why = "fault or equipment stop";
+      } else if (datalayer.system.status.bms_reset_status != BMS_RESET_IDLE) {
+        why = "BMS reset in progress";
+      } else if (bal_cycle != BalCycle::OFF) {
+        why = "a balance cycle is running";
+      } else if (contactorState != ContactorState::CLOSED || !bms_driving()) {
+        why = "contactors not closed in drive mode";
+#ifdef MG4_AC_SNAP
+      } else if (acsnap != AcSnap::ARMED && acsnap != AcSnap::DONE) {
+        why = "SoC snap in progress";
+#else
+      } else if (socfix_state != SocFixState::WATCHING) {
+        why = "SoC correction in progress";
+#endif
+      } else if (relearn_requested || relearn_state == Relearn::RUNNING) {
+        why = "cell SoC re-learn in progress";
+      } else if (clock_moved || clock_state == BmsClock::RUNNING) {
+        why = "BMS clock still to be put back";
+      } else if (clock_refused) {
+        why = "the BMS refuses clock changes (restart to try again)";
+      }
+      snprintf(text, size, "%s", why ? why : "contactors closed in drive mode");
+      return why == nullptr;
+    }
+    case QB_INTERVAL: {
+      if (!qb_attempted) {
+        snprintf(text, size, "no recent attempt");
+        return true;
+      }
+      const unsigned long ago_s = (now_ms - qb_attempt_ms) / 1000;
+      snprintf(text, size, "last attempt %lu min ago, next after %lu min", ago_s / 60,
+               (unsigned long)qb_interval_needed_s() / 60);
+      return ago_s >= qb_interval_needed_s();
+    }
+    case QB_TOP_CELL:
+      snprintf(text, size, "highest cell %u mV, needs %u-%u", max_mV, (unsigned)QB_TOP_CELL_MV,
+               (unsigned)RELEARN_MAX_CELL_MV - 1);
+      return cells_fresh && max_mV >= QB_TOP_CELL_MV && max_mV < RELEARN_MAX_CELL_MV;
+    case QB_LOW_CELL:
+      snprintf(text, size, "lowest cell %u mV, needs %u or more", min_mV, (unsigned)RELEARN_PLATEAU_TOP_MV);
+      return cells_fresh && min_mV >= RELEARN_PLATEAU_TOP_MV;
+    case QB_SPREAD: {
+      const int want = qb_low_cell_max_mV(max_mV);
+      snprintf(text, size, "lowest cell %u mV, needs %d or less for a 1.5%% SoC spread", min_mV, want);
+      return cells_fresh && (int)min_mV <= want;
+    }
+    case QB_NO_PLAN: {
+      bool left = bal_running;
+      for (uint8_t i = 0; i < BAL_MAX_CELLS; i++) {
+        left |= bal_demand[i] != 0 && bal_demand[i] != BAL_NOT_SEEN;
+      }
+      const bool known = bal_have_sum || qb_test.skip_sweep;
+      snprintf(
+          text, size, "%s",
+          left ? "balancing already planned" : (known ? "no balancing planned" : "waiting for a full 0x689 sweep"));
+      return known && !left;
+    }
+    case QB_SUPPLY:
+      snprintf(text, size, "BMS 12V supply %u.%uV, needs 12.4V", (unsigned)(bms_12v_dV / 10),
+               (unsigned)(bms_12v_dV % 10));
+      return bms_12v_dV >= BAL_12V_RESTART_DV;
+    case QB_TEMP:
+      snprintf(text, size, "cells %d to %d C, needs %d-%d", st.temperature_min_dC / 10, st.temperature_max_dC / 10,
+               (int)QB_MIN_TEMP_DC / 10, (int)QB_MAX_TEMP_DC / 10);
+      return temp_freshness > 0 && st.temperature_min_dC >= QB_MIN_TEMP_DC && st.temperature_max_dC <= QB_MAX_TEMP_DC;
+    case QB_PAGE1:
+      if (!bal_page_seen[BAL_CELL_SOC_PAGE - 1]) {
+        snprintf(text, size, "waiting for the BMS's cell SoCs (0xB0E5 page 1)");
+        return false;
+      }
+      snprintf(text, size, "BMS's own cell SoC spread %lu%%%s", (unsigned long)bms_cell_soc_spread_pct(),
+               bms_cell_soc_spread_pct() < QB_RELEARN_BELOW_PCT ? " (will re-learn first)" : "");
+      return true;
+    case QB_SETTLED: {
+      const uint32_t want_s = qb_test.settle_s != 0 ? qb_test.settle_s : QB_SETTLE_S;
+      const unsigned long s = qb_settle_mV != 0 ? (now_ms - qb_settle_ms) / 1000 : 0;
+      snprintf(text, size, "highest cell steady within %u mV for %lu min, needs %lu", (unsigned)QB_SETTLE_MV, s / 60,
+               (unsigned long)want_s / 60);
+      return qb_settle_mV != 0 && s >= want_s;
+    }
+    case QB_REST: {
+      const unsigned long s = qb_resting ? (now_ms - qb_rest_ms) / 1000 : 0;
+      const int dA = st.current_dA;
+      int n = snprintf(text, size, "closed and under %d A for %lu min, needs %lu (now %s%d.%d A, longest %lu min",
+                       SHUTDOWN_IDLE_DA / 10, s / 60, (unsigned long)qb_idle_needed_s() / 60, dA < 0 ? "-" : "",
+                       abs(dA) / 10, abs(dA) % 10, (unsigned long)qb_rest_best_s / 60);
+      if (qb_rest_ended && n > 0 && (size_t)n < size) {
+        if (qb_rest_end_why) {
+          n += snprintf(text + n, size - n, ", last ended by %s", qb_rest_end_why);
+        } else {
+          n += snprintf(text + n, size - n, ", last ended by %s%d.%d A", qb_rest_end_dA < 0 ? "-" : "",
+                        abs(qb_rest_end_dA) / 10, abs(qb_rest_end_dA) % 10);
+        }
+      }
+      if (n > 0 && (size_t)n < size) {
+        snprintf(text + n, size - n, ")");
+      }
+      return qb_resting && s >= qb_idle_needed_s();
+    }
+    default:
+      text[0] = '\0';
+      return false;
+  }
+}
+
+// Every 10ms tick, so no reading over the limit is missed: how long the pack
+// has rested with the contactors closed, and how long the top cell was steady.
+// Stale readings end both.
+void Mg4Battery::qb_track_rest(unsigned long now_ms) {
+  const bool fresh = cell_voltage_freshness > 0;
+  const bool rest = contactorState == ContactorState::CLOSED && bms_closed() && shutdown_current_idle();
+  if (rest && !qb_resting) {
+    qb_rest_ms = now_ms;
+  } else if (!rest && qb_resting) {
+    qb_rest_ended = true;
+    qb_rest_end_why = !fresh ? "missing cell data" : (shutdown_current_idle() ? "the contactors" : nullptr);
+    qb_rest_end_dA = datalayer.battery.status.current_dA;
+  }
+  qb_resting = rest;
+  if (rest && (now_ms - qb_rest_ms) / 1000 > qb_rest_best_s) {
+    qb_rest_best_s = (now_ms - qb_rest_ms) / 1000;
+  }
+
+  const uint16_t mV = datalayer.battery.status.cell_max_voltage_mV;
+  if (!fresh) {
+    qb_settle_mV = 0;
+  } else if (qb_settle_mV == 0 || mV >= qb_settle_mV + QB_SETTLE_MV || mV + QB_SETTLE_MV <= qb_settle_mV) {
+    qb_settle_mV = mV;
+    qb_settle_ms = now_ms;
+  }
+}
+
+void Mg4Battery::qb_set_step(QbStep step, unsigned long now_ms) {
+  qb_step = step;
+  qb_step_ms = now_ms;
+}
+
+void Mg4Battery::qb_start(unsigned long now_ms) {
+  const uint32_t spread = bms_cell_soc_spread_pct();
+  logging.printf("[MG4] Quick balance started (cells %u-%u mV, BMS's cell SoC spread %lu%%)\n",
+                 (unsigned)datalayer.battery.status.cell_min_voltage_mV,
+                 (unsigned)datalayer.battery.status.cell_max_voltage_mV, (unsigned long)spread);
+  bal_cycle = BalCycle::QUICK;
+  qb_result[0] = '\0';
+  qb_attempted = true;
+  qb_attempt_ms = now_ms;
+  qb_open_ms = 0;
+  qb_open_for_ms = 0;
+  qb_relearned = false;
+  qb_moved = false;
+  qb_clock_reads = 0;
+  qb_clock_disagreed = 0;
+  qb_slept_s = 0;
+  qb_logged = 0xFF;
+  if (spread >= QB_RELEARN_BELOW_PCT) {
+    qb_read_clock(now_ms);
+    return;
+  }
+  qb_page1_counter = bal_page[BAL_CELL_SOC_PAGE - 1][1];
+  relearn_requested = true;
+  qb_set_step(QbStep::RELEARN, now_ms);
+}
+
+void Mg4Battery::qb_read_clock(unsigned long now_ms) {
+  clock_state = BmsClock::IDLE;
+  qb_clock_reads = 0;
+  qb_clock_agreed = 0;
+  qb_set_step(QbStep::READ_CLOCK, now_ms);
+}
+
+void Mg4Battery::qb_open(unsigned long now_ms) {
+  bal_wake_armed = false;
+  qb_release = false;
+  qb_set_step(QbStep::OPENING, now_ms);
+  begin_shutdown();
+}
+
+// In OPEN_HOLD, t ticks after the pack opened: moves the BMS clock, then sends
+// 0x169 without its keep-awake bits for a moment. True once we may go silent.
+bool Mg4Battery::qb_open_hold_done(uint32_t t) {
+  if (qb_open_ms == 0) {
+    qb_open_ms = last_tick_ms;
+    clock_state = BmsClock::IDLE;
+  }
+  if (clock_state == BmsClock::IDLE) {
+    clock_begin(ClockJob::MOVE);  // tried again next tick if another request is queued
+  }
+  if (clock_state == BmsClock::DONE) {
+    qb_moved = true;
+    if (!qb_release && t + QB_RELEASE_T >= SHUTDOWN_OPEN_HOLD_T) {
+      qb_release = true;
+      qb_release_tick = mg4_seq_tick;
+    }
+    return qb_release && mg4_seq_tick - qb_release_tick >= QB_RELEASE_T;
+  }
+  // Without the clock change the sleep would count as seconds: close again.
+  if (clock_state == BmsClock::FAILED) {
+    abort_shutdown(ContactorState::WAITING_FOR_PACK, "BMS clock not changed");
+  } else if (last_tick_ms - qb_open_ms >= QB_CLOCK_TIMEOUT_MS) {
+    abort_shutdown(ContactorState::WAITING_FOR_PACK, "BMS clock change timed out");
+  }
+  return false;
+}
+
+// After the wake: did the BMS take the sleep as a long one, and is it balancing?
+void Mg4Battery::qb_check(unsigned long now_ms) {
+  if (qb_open_for_ms == 0 && contactorState == ContactorState::CLOSED && bms_closed()) {
+    qb_open_for_ms = now_ms - qb_open_ms;
+    logging.printf("[MG4] Quick balance: contactors were open for %lu.%lus\n", qb_open_for_ms / 1000,
+                   qb_open_for_ms % 1000 / 100);
+  }
+  if (datalayer.system.status.system_status == FAULT) {
+    end_bal_cycle("cancelled by fault");
+    return;
+  }
+  if (contactorState == ContactorState::OPENING) {
+    end_bal_cycle("the contactors did not close again");
+    return;
+  }
+  const uint32_t* gate = bal_page[BAL_GATE_PAGE - 1];
+  const bool gate_seen = bal_page_seen[BAL_GATE_PAGE - 1];
+  if (gate_seen) {
+    qb_slept_s = gate[0];
+  }
+  if (gate_seen && (gate[1] == 0 || gate[0] < QB_SLEEP_ACCEPT_S)) {
+    end_bal_cycle("sleep not accepted (BMS slept %lus, valid flag %lu)", (unsigned long)gate[0],
+                  (unsigned long)gate[1]);
+    return;
+  }
+  if (gate_seen && qb_open_for_ms != 0) {
+    bool planned = bal_running;
+    for (uint8_t i = 0; i < BAL_MAX_CELLS; i++) {
+      planned |= bal_demand[i] != 0 && bal_demand[i] != BAL_NOT_SEEN;
+    }
+    if (planned) {
+      end_bal_cycle("balancing %s, contactors were open for %lus", bal_running ? "running" : "planned",
+                    (qb_open_for_ms + 500) / 1000);
+      return;
+    }
+    if (bal_have_sum) {  // a full sweep since the wake, all zero
+      end_bal_cycle("no balancing planned (%s)", bal_no_plan_hint());
+      return;
+    }
+  }
+  if (now_ms - qb_step_ms >= QB_CHECK_MAX_MS) {
+    end_bal_cycle("no result from the BMS after %lu min", QB_CHECK_MAX_MS / 60000);
+  }
+}
+
+// Every 10ms tick, after the contactor state machine.
+void Mg4Battery::qb_tick(unsigned long now_ms) {
+  qb_track_rest(now_ms);
+
+  if (bal_cycle != BalCycle::QUICK) {
+    if (now_ms - qb_last_eval_ms < 1000) {
+      return;
+    }
+    qb_last_eval_ms = now_ms;
+    if (qb_attempted && now_ms - qb_attempt_ms >= qb_interval_needed_s() * 1000UL) {
+      qb_attempted = false;
+    }
+    if (!user_selected_mg4_quick_balance) {
+      qb_logged = 0xFF;
+      return;
+    }
+    char text[160];
+    uint8_t blocking = 0;
+    while (blocking < QB_COND_COUNT && qb_condition(blocking, now_ms, text, sizeof(text))) {
+      blocking++;
+    }
+    if (blocking == QB_COND_COUNT) {
+      qb_start(now_ms);
+    } else if (blocking != qb_logged && (qb_logged == 0xFF || now_ms - qb_logged_ms >= QB_LOG_MIN_MS)) {
+      logging.printf("[MG4] Quick balance waiting: %s\n", text);
+      qb_logged = blocking;
+      qb_logged_ms = now_ms;
+    }
+    return;
+  }
+
+  if (qb_step == QbStep::RELEARN || qb_step == QbStep::WAIT_SPREAD || qb_step == QbStep::READ_CLOCK ||
+      qb_step == QbStep::TEST_CLOCK) {
+    // Still closed: any change of circumstances calls it off.
+    if (contactorState != ContactorState::CLOSED || !bms_closed()) {
+      end_bal_cycle("stopped before opening: contactors opened");
+      return;
+    }
+    if (!qb_resting) {
+      end_bal_cycle("stopped before opening: pack no longer at rest");
+      return;
+    }
+  }
+
+  switch (qb_step) {
+    case QbStep::IDLE:
+      break;
+    case QbStep::RELEARN:
+      if (relearn_requested || relearn_state == Relearn::RUNNING) {
+        if (now_ms - qb_step_ms >= QB_RELEARN_MAX_MS) {
+          end_bal_cycle("stopped before opening: cell SoC re-learn timed out");
+        }
+      } else if (relearn_state == Relearn::DONE) {
+        qb_relearned = true;
+        qb_set_step(QbStep::WAIT_SPREAD, now_ms);
+      } else {
+        end_bal_cycle("stopped before opening: re-learn failed, %s", relearn_result);
+      }
+      break;
+    case QbStep::WAIT_SPREAD: {
+      const uint32_t spread = bms_cell_soc_spread_pct();
+      const bool refreshed = bal_page[BAL_CELL_SOC_PAGE - 1][1] != qb_page1_counter;
+      if (spread >= QB_RELEARN_BELOW_PCT || (refreshed && spread >= BAL_TOP_SPREAD_PCT)) {
+        logging.printf("[MG4] Quick balance: BMS's cell SoC spread is now %lu%%\n", (unsigned long)spread);
+        qb_read_clock(now_ms);
+      } else if (now_ms - qb_step_ms >= QB_SPREAD_MAX_MS) {
+        end_bal_cycle("stopped before opening: BMS's cell SoC spread still %lu%% after the re-learn",
+                      (unsigned long)spread);
+      }
+      break;
+    }
+    case QbStep::READ_CLOCK:
+      if (clock_state == BmsClock::DONE) {
+        const int64_t elapsed_s = (int64_t)((clock_read_ms - clock_ref_ms) / 1000);
+        const int64_t diff_s = clock_read_s - clock_ref_s - elapsed_s;
+        const bool agree = qb_clock_reads > 0 && diff_s >= -QB_CLOCK_AGREE_S && diff_s <= QB_CLOCK_AGREE_S;
+        clock_ref_s = clock_read_s;
+        clock_ref_ms = clock_read_ms;
+        clock_state = BmsClock::IDLE;
+        if (qb_clock_reads > 0 && !agree) {
+          qb_clock_disagreed++;
+        }
+        qb_clock_reads++;
+        qb_clock_agreed = agree ? qb_clock_agreed + 1 : 1;
+        if (qb_clock_agreed >= QB_CLOCK_AGREEING) {
+          qb_set_step(QbStep::TEST_CLOCK, now_ms);
+          break;
+        }
+      }
+      if (clock_state == BmsClock::FAILED) {
+        end_bal_cycle("stopped before opening: BMS clock: %s", clock_result);
+      } else if (qb_clock_reads >= QB_CLOCK_READS_MAX || now_ms - qb_step_ms >= QB_CLOCK_READ_MAX_MS) {
+        end_bal_cycle("stopped before opening: BMS clock not steady");
+      } else if (clock_state == BmsClock::IDLE &&
+                 (qb_clock_reads == 0 || now_ms - clock_ref_ms >= QB_CLOCK_READ_GAP_MS)) {
+        clock_begin(ClockJob::READ);
+      }
+      break;
+    case QbStep::TEST_CLOCK:
+      if (clock_state == BmsClock::DONE) {
+        qb_open(now_ms);
+      } else if (clock_state == BmsClock::FAILED) {
+        end_bal_cycle("stopped before opening: BMS clock: %s", clock_result);
+      } else if (now_ms - qb_step_ms >= QB_CLOCK_TEST_MAX_MS) {
+        end_bal_cycle("stopped before opening: BMS clock test timed out");
+      } else if (clock_state == BmsClock::IDLE) {
+        clock_begin(ClockJob::TEST);  // tried again next tick if another request is queued
+      }
+      break;
+    case QbStep::OPENING:
+      if (contactorState == ContactorState::SLEEPING) {
+        qb_release = false;
+        qb_set_step(QbStep::ASLEEP, now_ms);
+      }
+      break;
+    case QbStep::ASLEEP:
+      if (contactorState != ContactorState::SLEEPING && contactorState != ContactorState::WAKING) {
+        qb_set_step(QbStep::CHECK, now_ms);
+      }
+      break;
+    case QbStep::CHECK:
+      qb_check(now_ms);
+      break;
+  }
+}
+
+static void append_hm(String& html, unsigned long minutes) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%luh%02lum", minutes / 60, minutes % 60);
+  html += buf;
+}
+
+void Mg4Battery::render_quick_balance_html(String& html) {
+  char text[160];
+  html += "<h3>Quick balance</h3>";
+  if (qb_result[0]) {
+    html += "Last run, ";
+    append_hm(html, (last_tick_ms - qb_end_ms) / 60000);
+    html += " ago: ";
+    html += qb_result;
+    html += "<br>";
+    if (qb_relearned || qb_clock_reads > 0) {
+      html += "Details: ";
+      html += qb_relearned ? "re-learn done, " : "no re-learn, ";
+      snprintf(text, sizeof(text), "%u clock reads (%u disagreed)", (unsigned)qb_clock_reads,
+               (unsigned)qb_clock_disagreed);
+      html += text;
+      if (qb_moved) {
+        snprintf(text, sizeof(text), ", clock +%d min", (int)(QB_CLOCK_STEP_S / 60));
+        html += text;
+      }
+      if (qb_slept_s > 0) {
+        snprintf(text, sizeof(text), ", BMS counted %lus of sleep", (unsigned long)qb_slept_s);
+        html += text;
+      }
+      html += "<br>";
+    }
+  }
+  if (clock_result[0]) {
+    html += "BMS clock: ";
+    html += clock_result;
+    html += "<br>";
+  }
+  if (bal_cycle == BalCycle::QUICK) {
+    html += "Running: ";
+    switch (qb_step) {
+      case QbStep::RELEARN:
+        html += "re-learning the cell SoCs";
+        break;
+      case QbStep::WAIT_SPREAD:
+        html += "waiting for the BMS to show the cell SoC spread";
+        break;
+      case QbStep::READ_CLOCK:
+        snprintf(text, sizeof(text), "reading the BMS clock (%u so far, last %u of %u needed agree)",
+                 (unsigned)qb_clock_reads, (unsigned)qb_clock_agreed, (unsigned)QB_CLOCK_AGREEING);
+        html += text;
+        break;
+      case QbStep::TEST_CLOCK:
+        html += "checking that the BMS clock can be set";
+        break;
+      case QbStep::OPENING:
+        html += "opening the contactors";
+        break;
+      case QbStep::ASLEEP:
+        html += "short sleep";
+        break;
+      case QbStep::CHECK:
+        html += "checking that the BMS balances";
+        break;
+      default:
+        break;
+    }
+    snprintf(text, sizeof(text), ", for %lus (%lus since the start", (last_tick_ms - qb_step_ms) / 1000,
+             (last_tick_ms - qb_attempt_ms) / 1000);
+    html += text;
+    if (qb_open_ms != 0) {
+      snprintf(text, sizeof(text), ", contactors %s %lus", qb_open_for_ms != 0 ? "were open for" : "open for",
+               (qb_open_for_ms != 0 ? qb_open_for_ms : last_tick_ms - qb_open_ms) / 1000);
+      html += text;
+    }
+    html += ")<br>";
+    return;
+  }
+  // Also shown while off, to see on a real pack whether and when it would start.
+  html += user_selected_mg4_quick_balance ? "On, starts when all of these hold:<br>"
+                                          : "Off (see Settings), would start when all of these hold:<br>";
+  for (uint8_t i = 0; i < QB_COND_COUNT; i++) {
+    html += qb_condition(i, last_tick_ms, text, sizeof(text)) ? "&#10003; " : "&#10007; ";
+    html += text;
+    html += "<br>";
+  }
+}
+
+// ---- BMS clock (DID 0xB06D) ----
+
+// Seconds since 2000-01-01, or false if the bytes are no valid date.
+bool Mg4Battery::bms_clock_decode(const uint8_t* b, int64_t* seconds) {
+  static const uint8_t DAYS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  const unsigned y = b[0], mo = b[1], d = b[2];
+  if (y > 99 || mo < 1 || mo > 12 || d < 1 || b[3] > 23 || b[4] > 59 || b[5] > 59 ||
+      d > DAYS[mo - 1] + (mo == 2 && y % 4 == 0 ? 1u : 0u)) {
+    return false;
+  }
+  int64_t days = y * 365 + (y + 3) / 4 + d - 1;  // 2000 and every 4th year to 2099 are leap years
+  for (unsigned m = 1; m < mo; m++) {
+    days += DAYS[m - 1] + (m == 2 && y % 4 == 0 ? 1 : 0);
+  }
+  *seconds = days * 86400 + b[3] * 3600 + b[4] * 60 + b[5];
+  return true;
+}
+
+void Mg4Battery::bms_clock_encode(int64_t seconds, uint8_t* b) {
+  static const uint8_t DAYS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  uint32_t days = (uint32_t)(seconds / 86400);
+  const uint32_t s = (uint32_t)(seconds % 86400);
+  uint32_t y = 0;
+  while (days >= (y % 4 == 0 ? 366u : 365u)) {
+    days -= y % 4 == 0 ? 366 : 365;
+    y++;
+  }
+  uint32_t m = 0;
+  while (days >= DAYS[m] + (m == 1 && y % 4 == 0 ? 1u : 0u)) {
+    days -= DAYS[m] + (m == 1 && y % 4 == 0 ? 1 : 0);
+    m++;
+  }
+  b[0] = y;
+  b[1] = m + 1;
+  b[2] = days + 1;
+  b[3] = s / 3600;
+  b[4] = s / 60 % 60;
+  b[5] = s % 60;
+}
+
+// Starts a sequence that reads the clock, sets it to the reference (so nothing
+// changes), moves it QB_CLOCK_STEP_S ahead of that, or puts it back. False if another UDS request is queued.
+bool Mg4Battery::clock_begin(ClockJob job) {
+  if (!start_sequence(CLOCK_START)) {
+    return false;
+  }
+  clock_job = job;
+  clock_state = BmsClock::RUNNING;
+  return true;
+}
+
+void Mg4Battery::clock_finish(bool ok, const char* fmt, ...) {
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(clock_result, sizeof(clock_result), fmt, args);
+  va_end(args);
+  clock_state = ok ? BmsClock::DONE : BmsClock::FAILED;
+  logging.printf("[MG4] BMS clock: %s\n", clock_result);
+}
+
+void Mg4Battery::clock_sequence_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len) {
+  static const uint8_t EXTENDED_SESSION[] = {0x03};
+  static const uint8_t DID[] = {CLOCK_DID >> 8, CLOCK_DID & 0xFF};
+  const uint8_t nrc = (sid == 0x7F && len >= 3) ? data[2] : 0;
+  // What the clock would read by now if it had not been moved.
+  const int64_t right_s = clock_ref_s + (int64_t)((last_tick_ms - clock_ref_ms) / 1000);
+  int64_t target_s = 0;
+  switch (state) {
+    case CLOCK_START:
+      if (!send_sequence_message(CLOCK_SESSION, SID::DiagnosticSessionControl, EXTENDED_SESSION,
+                                 sizeof(EXTENDED_SESSION), CLOCK_TIMEOUT, 1)) {
+        clock_finish(false, "could not send the session request");
+      }
+      return;
+    case CLOCK_SESSION:
+      if (sid != 0x50) {
+        clock_finish(false, "extended session refused (NRC %02X)", nrc);
+        return;
+      }
+      if (clock_job == ClockJob::READ || clock_job == ClockJob::RESTORE) {
+        if (!send_sequence_message(CLOCK_READ, SID::ReadDataByIdentifier, DID, sizeof(DID), CLOCK_TIMEOUT, 1)) {
+          clock_finish(false, "could not send the read");
+        }
+        return;
+      }
+      if (bal_cycle != BalCycle::QUICK ||
+          qb_step != (clock_job == ClockJob::TEST ? QbStep::TEST_CLOCK : QbStep::OPENING)) {
+        clock_finish(false, "not changed, cycle cancelled");
+        return;
+      }
+      target_s = clock_job == ClockJob::TEST ? right_s : right_s + QB_CLOCK_STEP_S;
+      break;  // to the write
+    case CLOCK_READ: {
+      if (sid != 0x62 || len < 9) {
+        clock_finish(false, "read refused (NRC %02X)", nrc);
+        return;
+      }
+      clock_read_ms = last_tick_ms;
+      if (!bms_clock_decode(data + 3, &clock_read_s)) {
+        // Perhaps a momentary all zeros. As a plain read it counts as one that
+        // agrees with nothing, not even another like it.
+        clock_read_s = -1;
+        clock_finish(clock_job == ClockJob::READ, "not a valid date");
+        return;
+      }
+      if (clock_job == ClockJob::READ) {
+        clock_finish(true, "read 20%02u-%02u-%02u %02u:%02u:%02u", data[3], data[4], data[5], data[6], data[7],
+                     data[8]);
+        return;
+      }
+      // Only undo a change that is really there. Anything else may be one of
+      // the momentary wrong dates, so it is read again later.
+      const int64_t off_s = clock_read_s - right_s;
+      if (off_s >= -CLOCK_TOLERANCE_S && off_s <= CLOCK_TOLERANCE_S) {
+        clock_moved = false;
+        clock_finish(true, "already right");
+        return;
+      }
+      if (off_s < QB_CLOCK_STEP_S - CLOCK_TOLERANCE_S || off_s > QB_CLOCK_STEP_S + CLOCK_TOLERANCE_S) {
+        clock_finish(false, "off by %ld s, not our change: left alone", (long)off_s);
+        return;
+      }
+      target_s = clock_read_s - QB_CLOCK_STEP_S;
+      break;  // to the write
+    }
+    case CLOCK_WRITE:
+      if (sid == 0x6E) {
+        clock_moved = clock_job == ClockJob::MOVE;
+        if (clock_moved) {
+          clock_finish(true, "moved forward %d min", (int)(QB_CLOCK_STEP_S / 60));
+        } else {
+          clock_finish(true, clock_job == ClockJob::TEST ? "can be set" : "put back");
+        }
+      } else {
+        if (clock_job != ClockJob::RESTORE) {
+          clock_moved = false;
+          clock_refused = nrc != 0x21 && nrc != 0x22;  // busy or wrong conditions may pass
+        }
+        clock_finish(false, "write refused (NRC %02X)", nrc);
+      }
+      return;
+    default:
+      return;
+  }
+
+  uint8_t write[8] = {DID[0], DID[1]};
+  bms_clock_encode(target_s, write + 2);
+  if (!send_sequence_message(CLOCK_WRITE, SID::WriteDataByIdentifier, write, sizeof(write), CLOCK_WRITE_TIMEOUT, 1)) {
+    clock_finish(false, "could not send the write");
+    return;
+  }
+  if (clock_job == ClockJob::MOVE) {
+    clock_moved = true;  // assumed until the BMS says otherwise
+    clock_tries = 0;
+  }
+}
+
+// Puts the clock back once the BMS is awake and the quick balance is over,
+// however it ended.
+void Mg4Battery::clock_restore_tick(unsigned long now_ms) {
+  if (!clock_moved || clock_state == BmsClock::RUNNING || bal_cycle == BalCycle::QUICK ||
+      relearn_state == Relearn::RUNNING || cell_voltage_freshness <= 0) {
+    return;
+  }
+  if (contactorState != ContactorState::CLOSED && contactorState != ContactorState::OPENING &&
+      contactorState != ContactorState::BAL_HOLD) {
+    return;
+  }
+  if (clock_tries > 0 && now_ms - clock_try_ms < CLOCK_RESTORE_RETRY_MS) {
+    return;
+  }
+  if (clock_tries >= CLOCK_RESTORE_TRIES) {
+    clock_moved = false;
+    snprintf(clock_result, sizeof(clock_result), "could not be put back, may be %d min fast",
+             (int)(QB_CLOCK_STEP_S / 60));
+    logging.printf("[MG4] BMS clock: %s\n", clock_result);
+    return;
+  }
+  if (clock_begin(ClockJob::RESTORE)) {
+    clock_tries++;
+    clock_try_ms = now_ms;
+  }
+}
+
 void Mg4Battery::transmit_can(unsigned long currentMillis) {
   if (datalayer.system.status.bms_reset_status != BMS_RESET_IDLE) {
     // Transmitting towards battery is halted while BMS is being reset
@@ -2343,6 +3041,8 @@ void Mg4Battery::transmit_can(unsigned long currentMillis) {
     if (sleeping) {
       sleep_tick(currentMillis);
     }
+    qb_tick(currentMillis);
+    clock_restore_tick(currentMillis);
 
     // We don't send any contactor messages until we've decided whether we're
     // opening or closing (to allow a closed pack to stay closed during reboot),
@@ -2564,7 +3264,7 @@ String Mg4Battery::get_uds_info_html() {
   const uint32_t soc_budget = SOCFIX_HTML_BUDGET;
 #endif
   html.reserve(1024 + SUMMARY_HTML_BUDGET + SLEEP_HTML_BUDGET + MODE_HTML_BUDGET + iso_history_count * 9 +
-               BAL_HTML_BUDGET + BAL_STATUS_HTML_BUDGET + soc_budget + RELEARN_HTML_BUDGET);
+               BAL_HTML_BUDGET + BAL_STATUS_HTML_BUDGET + soc_budget + RELEARN_HTML_BUDGET + QUICK_BALANCE_HTML_BUDGET);
 
   render_summary_html(html);
   render_sleep_html(html);
@@ -2612,6 +3312,7 @@ String Mg4Battery::get_uds_info_html() {
     html += "<br>BMS limits: N/A";
   }
 
+  render_quick_balance_html(html);
   render_bal_status_html(html);
   render_balancing_html(html);
 
@@ -2758,15 +3459,9 @@ void Mg4Battery::render_sleep_html(String& html) {
   render_bal_cycle_html(html);
 }
 
-static void append_hm(String& html, unsigned long minutes) {
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%luh%02lum", minutes / 60, minutes % 60);
-  html += buf;
-}
-
 void Mg4Battery::render_bal_cycle_html(String& html) {
   char buf[48];
-  if (bal_cycle == BalCycle::OFF) {
+  if (bal_cycle == BalCycle::OFF || bal_cycle == BalCycle::QUICK) {
     if (bal_cycle_result[0]) {
       html += "<br>Last balance cycle: ";
       html += bal_cycle_result;
@@ -3086,6 +3781,10 @@ void Mg4Battery::soc_write_finish(bool ok, const char* fmt, ...) {
 }
 
 void Mg4Battery::on_uds_sequence_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len) {
+  if (state >= CLOCK_START && state <= CLOCK_WRITE) {
+    clock_sequence_step(state, sid, data, len);
+    return;
+  }
   static const uint8_t EXTENDED_SESSION[] = {0x03};
   const uint8_t write[] = {(uint8_t)(soc_write_did >> 8), (uint8_t)soc_write_did, (uint8_t)(soc_write_value >> 8),
                            (uint8_t)soc_write_value};
@@ -3130,6 +3829,9 @@ void Mg4Battery::on_uds_sequence_timeout(uint16_t state) {
   if (state == RELEARN_SESSION || state == RELEARN_WRITE) {
     soc_write_finish(false, "no response from the BMS to the %s",
                      state == RELEARN_SESSION ? "session request" : "write");
+  } else if (state >= CLOCK_SESSION && state <= CLOCK_WRITE) {
+    clock_finish(false, "no response from the BMS to the %s",
+                 state == CLOCK_SESSION ? "session request" : (state == CLOCK_READ ? "clock read" : "clock write"));
   }
 }
 

@@ -694,7 +694,7 @@ void init_webserver() {
       "NCCONTACTOR",   "TRIBTR",       "CNTCTRLTRI",   "ESPNOWENABLED",  "PRIMOGEN24",  "LOWPASSFILTER",
       "WEBAUTH",       "SLOWCANINV",   "CHGTAPERSOC",  "MEASURECPUTEMP", "SYSLOGEN",    "PERBMSDEFSOC",
       "PERBMSSKIPBAL", "INVOFFGRID",   "CHGESTIMATED", "MQTTHEAP",       "HADISCFWU",   "INVACCREB",
-      "LEAFAUTOOFS",   "PARHEADROOM",  "VOLVOINSPECT",
+      "LEAFAUTOOFS",   "PARHEADROOM",  "VOLVOINSPECT", "MG4QBAL",
 #ifdef HW_UNIFIED_S3
       "OFFGRIDSKIP",
 #endif  // HW_UNIFIED_S3
@@ -716,7 +716,7 @@ void init_webserver() {
       "GTWCHASSIS",    "GTWPACK",       "LEDMODE",    "GPIOOPT1",   "GPIOOPT2",     "GPIOOPT3",      "INVSUNTYPE",
       "GPIOOPT4",      "PYLONBAUD",     "PYLONBRAND", "DALYPWRPCT", "DALYPWRDV",    "DALYDVSTART",   "DALYPWRDEG",
       "DALYPWR0C",     "GPIOOPT5",      "GPIOOPT6",   "INVICNT",    "FOXESSTYPE",   "FOXESSSUBTYPE", "FOXESSMODULES",
-      "CHGTAPERSTART", "CHGTAPERFLOOR", "SYSLOGPORT", "SYSLOGFAC",  "PERBMSRESETH",
+      "CHGTAPERSTART", "CHGTAPERFLOOR", "SYSLOGPORT", "SYSLOGFAC",  "PERBMSRESETH", "MG4QBHOURS",
 #ifndef SMALL_FLASH_DEVICE
       "CTVNOM",        "CTANOM",        "QNHIPN",     "QNHVO",      "BMWI3SOCHAVR", "BMWI3ENDCHGW",  "BMWI3RAMPMV",
 #endif  // SMALL_FLASH_DEVICE
@@ -1288,7 +1288,7 @@ void init_webserver() {
   }
 
   register_dump_can_route(server);
-  
+
   update_string_setting("/batteryAction", [](String value) {
     int commaIndex = value.indexOf(',');
     if (commaIndex == -1) {

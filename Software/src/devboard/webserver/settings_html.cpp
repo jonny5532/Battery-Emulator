@@ -1352,6 +1352,14 @@ String raw_settings_processor(const String& var, BatteryEmulatorSettingsStore& s
     return settings.getBool("INTERLOCKREQ") ? "checked" : "";
   }
 
+  if (var == "MG4QBAL") {
+    return settings.getBool("MG4QBAL") ? "checked" : "";
+  }
+
+  if (var == "MG4QBHOURS") {
+    return String(settings.getUInt("MG4QBHOURS", 24));
+  }
+
   if (var == "LEAFAUTOOFS") {
     return settings.getBool("LEAFAUTOOFS", true) ? "checked" : "";
   }
@@ -2010,6 +2018,11 @@ String qnhck_zero_text(uint16_t zero_mV) {
       display: contents;
     }
 
+    form .if-mg4 { display: none; }
+    form[data-battery="96"] .if-mg4 {
+      display: contents;
+    }
+
     form .if-daly { display: none; }
     form[data-battery="23"] .if-daly {
       display: contents;
@@ -2432,6 +2445,15 @@ String qnhck_zero_text(uint16_t zero_mV) {
         <div class="if-volvo-spa">
             <label for='VOLVOINSPECT'>Inspection mode (never close contactors, keep DTCs): </label>
             <input type='checkbox' name='VOLVOINSPECT' id='VOLVOINSPECT' value='on' %VOLVOINSPECT% />
+        </div>
+
+        <div class="if-mg4">
+          <label for='MG4QBAL'>Automatic quick balance (opens the contactors for about 30 s when the full pack is at rest): </label>
+          <input type='checkbox' name='MG4QBAL' id='MG4QBAL' value='on' %MG4QBAL% />
+
+          <label>Time between quick balances (hours): </label>
+          <input type='number' name='MG4QBHOURS' value="%MG4QBHOURS%"
+          min="1" max="720" step="1" />
         </div>
 
         <div class="if-daly">

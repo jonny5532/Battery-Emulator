@@ -715,6 +715,9 @@ void setup_battery() {
 bool user_selected_LEAF_interlock_mandatory = false;
 uint8_t user_selected_LEAF_chg_sta_rq[3] = {0, 0, 0};
 bool user_selected_LEAF_auto_current_offset = true;
+/* User-selected MG4 settings: automatic balancing with a short contactor opening (see Mg4Battery::QbStep) */
+bool user_selected_mg4_quick_balance = false;
+uint16_t user_selected_mg4_quick_balance_interval_h = 24;  // between attempts
 /* User-selected Tesla settings */
 bool user_selected_tesla_digital_HVIL = false;
 /* User-selected Volvo SPA settings: inspection mode never closes the contactors and keeps the stored DTCs */
