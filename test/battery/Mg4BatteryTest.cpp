@@ -43,6 +43,8 @@ class TestableMg4Battery : public Mg4Battery {
   using Mg4Battery::qb_attempted;
   using Mg4Battery::QB_CLOCK_STEP_S;
   using Mg4Battery::qb_low_cell_max_mV;
+  using Mg4Battery::QB_NMC_SPREAD_MV;
+  using Mg4Battery::QB_NMC_TOP_CELL_MV;
   using Mg4Battery::qb_result;
   using Mg4Battery::qb_step;
   using Mg4Battery::qb_test;
@@ -2455,8 +2457,14 @@ class Mg4QuickBalanceTest : public Mg4SleepTest {
   }
 
   // A closed, rested pack with every start condition met within seconds.
-  void ready_pack() {
-    identify_as_51kwh_lfp();
+  void ready_pack(bool nmc = false) {
+    if (nmc) {
+      max_mV = 4170;
+      min_mV = 4140;
+      identify_as_64kwh_nmc();
+    } else {
+      identify_as_51kwh_lfp();
+    }
     send_12c(max_mV, min_mV, 0, 3500);
     send_15b_fd(7, 990);
     step_10ms(3);
@@ -2705,6 +2713,61 @@ TEST_F(Mg4QuickBalanceTest, NeedsAHighTopCellAndALowEnoughBottomCell) {
   min_mV = 3347;
   run_s(10);
   EXPECT_TRUE(battery->qb_attempted);
+}
+
+TEST_F(Mg4QuickBalanceTest, NmcRunsWithoutARelearn) {
+  ready_pack(true);
+  set_bms_spread(98, 97);
+  run_s(45);
+  EXPECT_EQ(relearns, 0);
+  ASSERT_EQ(clock_writes.size(), 2u) << battery->qb_result;
+  EXPECT_NEAR(clock_writes[1], STEP_S, 2);
+}
+
+TEST_F(Mg4QuickBalanceTest, NmcConditions) {
+  ready_pack(true);
+  set_bms_spread(98, 98);  // LFP would re-learn
+  run_s(10);
+  EXPECT_FALSE(battery->qb_attempted);
+  expect_page("&#10007; BMS's own cell SoC spread 0%, needs 1% (no re-learn on NMC)");
+  set_bms_spread(98, 97);
+  max_mV = TestableMg4Battery::QB_NMC_TOP_CELL_MV - 1;
+  min_mV = max_mV - 30;
+  run_s(10);
+  EXPECT_FALSE(battery->qb_attempted) << "top cell too low";
+  max_mV = TestableMg4Battery::QB_NMC_TOP_CELL_MV;
+  min_mV = max_mV - TestableMg4Battery::QB_NMC_SPREAD_MV + 1;
+  run_s(10);
+  EXPECT_FALSE(battery->qb_attempted) << "spread too small";
+  min_mV--;
+  run_s(10);
+  EXPECT_TRUE(battery->qb_attempted);
+}
+
+TEST_F(Mg4QuickBalanceTest, ManualRelearnVoltageLimitIsHigherOnNmc) {
+  ready_pack(true);
+  user_selected_mg4_quick_balance = false;
+  battery->request_cell_soc_relearn();  // at 4140-4170 mV
+  run_s(5);
+  EXPECT_EQ(relearns, 1);
+  expect_page("done, accepted at 4140-4170 mV, SoC was 99.0% (");
+  max_mV = 4210;
+  run_s(1);
+  battery->request_cell_soc_relearn();
+  run_s(5);
+  EXPECT_EQ(relearns, 1);
+  expect_page("not done, cells must be between 1.5 and 4.21 V (now 4140-4210 mV)");
+}
+
+TEST_F(Mg4QuickBalanceTest, ManualRelearnVoltageLimitOnLfp) {
+  ready_pack();
+  user_selected_mg4_quick_balance = false;
+  max_mV = 3650;
+  run_s(1);
+  battery->request_cell_soc_relearn();
+  run_s(5);
+  EXPECT_EQ(relearns, 0);
+  expect_page("not done, cells must be between 1.5 and 3.65 V (now 3346-3650 mV)");
 }
 
 // The limit for the lowest cell against the BMS's own OCV table points.

@@ -2316,7 +2316,7 @@ const char* Mg4Battery::bal_no_plan_hint() const {
   if (top && bal_page_seen[g] && bal_page[g][4] < BAL_TOP_REST_S) {
     return "rest under 30 min";
   }
-  return "cell spread below the BMS threshold";
+  return is_lfp() ? "cell spread below the BMS threshold" : "the BMS's limits for NMC aren't known";
 }
 
 // Likely reason the BMS isn't running a planned balance. Below 12.4V the
@@ -2348,6 +2348,10 @@ const char* Mg4Battery::bal_inhibit_hint() const {
 
 // ---- Quick balance ----
 
+bool Mg4Battery::is_lfp() {
+  return datalayer.battery.info.chemistry == battery_chemistry_enum::LFP;
+}
+
 uint32_t Mg4Battery::qb_idle_needed_s() const {
   return qb_test.idle_s != 0 ? qb_test.idle_s : QB_REST_S;
 }
@@ -2376,8 +2380,8 @@ bool Mg4Battery::qb_condition(uint8_t cond, unsigned long now_ms, char* text, si
   switch (cond) {
     case QB_READY: {
       const char* why = nullptr;
-      if (!batteryIdentified || datalayer.battery.info.chemistry != battery_chemistry_enum::LFP) {
-        why = "needs an identified LFP pack";
+      if (!batteryIdentified) {
+        why = "needs an identified pack";
       } else if (datalayer.system.status.system_status == FAULT || datalayer.system.info.equipment_stop_active) {
         why = "fault or equipment stop";
       } else if (datalayer.system.status.bms_reset_status != BMS_RESET_IDLE) {
@@ -2413,16 +2417,23 @@ bool Mg4Battery::qb_condition(uint8_t cond, unsigned long now_ms, char* text, si
                (unsigned long)qb_interval_needed_s() / 60);
       return ago_s >= qb_interval_needed_s();
     }
-    case QB_TOP_CELL:
-      snprintf(text, size, "highest cell %u mV, needs %u-%u", max_mV, (unsigned)QB_TOP_CELL_MV,
-               (unsigned)RELEARN_MAX_CELL_MV - 1);
-      return cells_fresh && max_mV >= QB_TOP_CELL_MV && max_mV < RELEARN_MAX_CELL_MV;
+    case QB_TOP_CELL: {
+      const unsigned from = is_lfp() ? QB_TOP_CELL_MV : QB_NMC_TOP_CELL_MV;
+      const unsigned below = is_lfp() ? RELEARN_MAX_CELL_MV : MAX_CELL_VOLTAGE_NMC_MV;
+      snprintf(text, size, "highest cell %u mV, needs %u-%u", max_mV, from, below - 1);
+      return cells_fresh && max_mV >= from && max_mV < below;
+    }
     case QB_LOW_CELL:
+      if (!is_lfp()) {  // no flat part to stay clear of
+        snprintf(text, size, "lowest cell %u mV (no lower limit on NMC)", min_mV);
+        return cells_fresh;
+      }
       snprintf(text, size, "lowest cell %u mV, needs %u or more", min_mV, (unsigned)RELEARN_PLATEAU_TOP_MV);
       return cells_fresh && min_mV >= RELEARN_PLATEAU_TOP_MV;
     case QB_SPREAD: {
-      const int want = qb_low_cell_max_mV(max_mV);
-      snprintf(text, size, "lowest cell %u mV, needs %d or less for a 1.5%% SoC spread", min_mV, want);
+      const int want = is_lfp() ? qb_low_cell_max_mV(max_mV) : (int)max_mV - QB_NMC_SPREAD_MV;
+      snprintf(text, size, "lowest cell %u mV, needs %d or less for a %s SoC spread", min_mV, want,
+               is_lfp() ? "1.5%" : "~1.8%");
       return cells_fresh && (int)min_mV <= want;
     }
     case QB_NO_PLAN: {
@@ -2448,6 +2459,11 @@ bool Mg4Battery::qb_condition(uint8_t cond, unsigned long now_ms, char* text, si
       if (!bal_page_seen[BAL_CELL_SOC_PAGE - 1]) {
         snprintf(text, size, "waiting for the BMS's cell SoCs (0xB0E5 page 1)");
         return false;
+      }
+      if (!is_lfp()) {
+        snprintf(text, size, "BMS's own cell SoC spread %lu%%, needs %lu%% (no re-learn on NMC)",
+                 (unsigned long)bms_cell_soc_spread_pct(), (unsigned long)BAL_TOP_SPREAD_PCT);
+        return bms_cell_soc_spread_pct() >= BAL_TOP_SPREAD_PCT;
       }
       snprintf(text, size, "BMS's own cell SoC spread %lu%%%s", (unsigned long)bms_cell_soc_spread_pct(),
                bms_cell_soc_spread_pct() < QB_RELEARN_BELOW_PCT ? " (will re-learn first)" : "");
@@ -2533,7 +2549,7 @@ void Mg4Battery::qb_start(unsigned long now_ms) {
   qb_clock_disagreed = 0;
   qb_slept_s = 0;
   qb_logged = 0xFF;
-  if (spread >= QB_RELEARN_BELOW_PCT) {
+  if (spread >= QB_RELEARN_BELOW_PCT || !is_lfp()) {
     qb_read_clock(now_ms);
     return;
   }
@@ -3676,6 +3692,9 @@ void Mg4Battery::render_cell_soc_spread_html(String& html) {
 // What the BMS will learn from these cell voltages, or nullptr if they are
 // in the useful window. Assumes rested cells (OCV).
 const char* Mg4Battery::relearn_hint(uint16_t max_mV, uint16_t min_mV) const {
+  if (!is_lfp()) {
+    return nullptr;  // these are about the LFP curve
+  }
   if (min_mV >= RELEARN_OCV_FULL_MV) {
     return "every cell is at or above 3.419 V and reads 100%, so no spread is learnt (let the cells rest)";
   }
@@ -3728,8 +3747,10 @@ void Mg4Battery::relearn_tick(unsigned long now_ms) {
                    abs_dA % 10);
     return;
   }
-  if (max_mV >= RELEARN_MAX_CELL_MV || min_mV <= RELEARN_MIN_CELL_MV) {
-    relearn_finish(false, "cells must be between 1.5 and 3.65 V (now %u-%u mV)", (unsigned)min_mV, (unsigned)max_mV);
+  const unsigned below_mV = is_lfp() ? RELEARN_MAX_CELL_MV : MAX_CELL_VOLTAGE_NMC_MV;
+  if (max_mV >= below_mV || min_mV <= RELEARN_MIN_CELL_MV) {
+    relearn_finish(false, "cells must be between 1.5 and %u.%02u V (now %u-%u mV)", below_mV / 1000,
+                   below_mV % 1000 / 10, (unsigned)min_mV, (unsigned)max_mV);
     return;
   }
   if (!start_relearn(now_ms, max_mV, min_mV)) {
@@ -3757,6 +3778,7 @@ bool Mg4Battery::start_relearn(unsigned long now_ms, uint16_t max_mV, uint16_t m
   relearn_at_ms = now_ms;
   relearn_max_mV = max_mV;
   relearn_min_mV = min_mV;
+  relearn_soc_cp = bms_soc_centipercent;
   relearn_result[0] = 0;
   logging.printf("[MG4] Cell SoC re-learn: sending (cells %u-%u mV)\n", (unsigned)min_mV, (unsigned)max_mV);
   return true;
@@ -3809,8 +3831,9 @@ void Mg4Battery::on_uds_sequence_step(uint16_t state, uint8_t sid, const uint8_t
       if (sid == 0x6E && soc_write_did != RELEARN_DID) {
         soc_write_finish(true, "accepted");
       } else if (sid == 0x6E) {
-        soc_write_finish(true, "accepted at %u-%u mV%s%s", (unsigned)relearn_min_mV, (unsigned)relearn_max_mV,
-                         hint ? ": " : "", hint ? hint : "");
+        soc_write_finish(true, "accepted at %u-%u mV, SoC was %u.%u%%%s%s", (unsigned)relearn_min_mV,
+                         (unsigned)relearn_max_mV, relearn_soc_cp / 100, relearn_soc_cp % 100 / 10, hint ? ": " : "",
+                         hint ? hint : "");
       } else if (nrc == 0x33) {
         soc_write_finish(false, "security access denied (NRC 33), the unlock failed");
       } else if (nrc == 0x22) {

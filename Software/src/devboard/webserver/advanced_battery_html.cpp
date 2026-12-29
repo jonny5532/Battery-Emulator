@@ -75,8 +75,10 @@ std::vector<BatteryCommand> battery_commands = {
      [](Battery* b) { b->request_balance_stop(); }, true},
     {"relearnCellSoc", "Re-learn cell SoC",
      "re-learn the per-cell SoCs from the cell voltages? Use it with the pack at rest (0 A, ideally 30+ minutes "
-     "after charging) and the top cells between about 3.36 and 3.42 V. Straight after a charge every cell reads "
-     "100% and no spread is learnt; on the flat part of the curve (3.30-3.34 V) the spread is overstated.",
+     "after charging). LFP: with the top cells between about 3.36 and 3.42 V. Straight after a charge every cell reads "
+     "100% and no spread is learnt; on the flat part of the curve (3.30-3.34 V) the spread is overstated. NMC: "
+     "untested, "
+     "note the SoC first, it may change.",
      [](Battery* b) { return b && b->supports_cell_soc_relearn() && !b->is_cell_soc_relearn_active(); },
      [](Battery* b) { b->request_cell_soc_relearn(); }, true},
     {"isolationTest", "Isolation Test", "start an isolation test?",

@@ -229,7 +229,7 @@ class Mg4Battery : public UdsCanBattery {
   };
   // Start conditions, in the order they are reported.
   enum QbCond : uint8_t {
-    QB_READY,     // LFP, identified, closed in drive mode, nothing else going on
+    QB_READY,     // identified, closed in drive mode, nothing else going on
     QB_INTERVAL,  // long enough since the last attempt
     QB_TOP_CELL,
     QB_LOW_CELL,
@@ -246,6 +246,11 @@ class Mg4Battery : public UdsCanBattery {
   // can't check it: moving its clock satisfies its own 30 min limit.
   static constexpr uint32_t QB_REST_S = 30 * 60;
   static constexpr uint16_t QB_TOP_CELL_MV = 3365;  // BAL_TOP_CELL_MV plus a margin
+  // NMC: guesses from a typical NMC curve (~95 % SoC, and ~1.8 % at ~11 mV per %
+  // near the top). The limits of the NMC packs' BMS aren't known, nor whether its
+  // re-learn works, so there is no re-learn: its own spread has to be enough.
+  static constexpr uint16_t QB_NMC_TOP_CELL_MV = 4120;
+  static constexpr uint16_t QB_NMC_SPREAD_MV = 20;
   static constexpr uint32_t QB_SETTLE_S = 10 * 60;
   static constexpr uint16_t QB_SETTLE_MV = 2;
   static constexpr int32_t QB_MIN_TEMP_DC = 50;  // the OCV table is for 25 C
@@ -314,6 +319,7 @@ class Mg4Battery : public UdsCanBattery {
   // the BMS's 25 C OCV table is 97 % at 3342.0 mV, 99 % at 3361.6 mV and 100 % from
   // 3419.3 mV; this line follows it to within 1 mV from QB_TOP_CELL_MV up.
   static int qb_low_cell_max_mV(int max_mV) { return 3347 + ((max_mV < 3419 ? max_mV : 3419) - 3362) / 6; }
+  static bool is_lfp();
   uint32_t qb_idle_needed_s() const;
   uint32_t qb_interval_needed_s() const;
   uint32_t bms_cell_soc_spread_pct() const;
@@ -388,7 +394,10 @@ class Mg4Battery : public UdsCanBattery {
   };
   enum class Relearn : uint8_t { IDLE, RUNNING, DONE, FAILED };
   static constexpr uint16_t RELEARN_DID = 0xB094;
-  static constexpr uint16_t RELEARN_MAX_CELL_MV = 3650;  // the BMS ignores cells at or above this
+  // The LFP BMS ignores cells at or above this (its end-of-charge voltage), but
+  // still answers that it accepted the request. The NMC packs' limit isn't known,
+  // so there MAX_CELL_VOLTAGE_NMC_MV is used.
+  static constexpr uint16_t RELEARN_MAX_CELL_MV = 3650;
   static constexpr uint16_t RELEARN_MIN_CELL_MV = 1500;
   static constexpr uint16_t RELEARN_OCV_FULL_MV = 3419;     // reads 100 % from here up
   static constexpr uint16_t RELEARN_PLATEAU_TOP_MV = 3342;  // 97 %; below it the curve is (nearly) flat
@@ -401,6 +410,7 @@ class Mg4Battery : public UdsCanBattery {
   unsigned long relearn_at_ms = 0;  // when it was sent / finished
   uint16_t relearn_max_mV = 0;      // cell max / min when it was sent
   uint16_t relearn_min_mV = 0;
+  uint16_t relearn_soc_cp = 0;  // the BMS's pack SoC when it was sent
   char relearn_result[160] = {0};
 
   // The two UDS writes that change the BMS's SoC share one sequence (session, then write): the
