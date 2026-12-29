@@ -48,11 +48,18 @@ class TestableMg4Battery : public Mg4Battery {
   using Mg4Battery::sleep_self_wakes;
   using Mg4Battery::SLEEP_SILENT_MS;
   using Mg4Battery::SNAP_ABSORB_MAX_S;
+  using Mg4Battery::SNAP_IN_DRIVE;
   using Mg4Battery::SNAP_MAX_DA;
   using Mg4Battery::SNAP_OVER_S;
   using Mg4Battery::snapEnded;
   using Mg4Battery::WAKE_REQ03_T;
 };
+
+// These cover the 3.75V drive-mode snap, which is compiled in but not selected.
+#define NEEDS_DRIVE_SNAP()                  \
+  if (!TestableMg4Battery::SNAP_IN_DRIVE) { \
+    GTEST_SKIP() << "SNAP_IN_DRIVE is off"; \
+  }
 
 class Mg4BatteryTest : public ::testing::Test {
  protected:
@@ -698,6 +705,7 @@ TEST_F(Mg4BatteryTest, SummaryShowsIdentifiersAndModeFirst) {
 }
 
 TEST_F(Mg4BatteryTest, SnapClampOnlyInAbsorption) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   // Below absorption: full power, the 2A clamp must not strangle a normal charge.
   tick_1s(3300, 3290, 100, 3500, 500);
@@ -730,6 +738,7 @@ TEST_F(Mg4BatteryTest, SnapClampLatchesWhenVoltageSags) {
 }
 
 TEST_F(Mg4BatteryTest, StaleCellVoltagesReleaseSnapForce) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   // Zero EMA history at boot: already-full pack ends the snap and forces 100%.
   tick_1s(3700, 3650, 20, 3800, 970);
@@ -749,6 +758,7 @@ TEST_F(Mg4BatteryTest, StaleCellVoltagesReleaseSnapForce) {
 }
 
 TEST_F(Mg4BatteryTest, SnapEndedTapersToAbsorbVoltage) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   // Zero EMA history at boot: already-full pack ends the snap immediately.
   tick_1s(3660, 3640, 20, 3800, 970);
@@ -784,6 +794,7 @@ TEST_F(Mg4BatteryTest, NmcChargeFollowsBmsLimitNearFull) {
 }
 
 TEST_F(Mg4BatteryTest, SnapEndsOnTaperCurrentAndForcesSoc) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   warmup_bulk();
   // 0.5A charge at 3700mV: the EMA decays from bulk history and ends the snap.
@@ -815,6 +826,7 @@ TEST_F(Mg4BatteryTest, SnapClampCurrentDoesNotEndSnap) {
 }
 
 TEST_F(Mg4BatteryTest, SnapEndsOnSustainedOvervoltage) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   warmup_bulk();
   // 2A held above 3750mV: current average stays high so only the 30s timer trips.
@@ -828,6 +840,7 @@ TEST_F(Mg4BatteryTest, SnapEndsOnSustainedOvervoltage) {
 }
 
 TEST_F(Mg4BatteryTest, SnapEndsInstantlyAtAbort) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   tick_1s(3760, 3700, 20, 3900, 970);
   EXPECT_TRUE(battery->snapEnded);
@@ -835,6 +848,7 @@ TEST_F(Mg4BatteryTest, SnapEndsInstantlyAtAbort) {
 }
 
 TEST_F(Mg4BatteryTest, SnapRearmsBelowReset) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   // Zero EMA history at boot: already-full pack ends the snap immediately.
   for (int i = 0; i < 3; i++) {
@@ -848,6 +862,7 @@ TEST_F(Mg4BatteryTest, SnapRearmsBelowReset) {
 }
 
 TEST_F(Mg4BatteryTest, SnapForceHeldDownToHoldVoltage) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   // Zero EMA history at boot: already-full pack ends the snap immediately.
   for (int i = 0; i < 3; i++) {
@@ -884,6 +899,7 @@ TEST_F(Mg4BatteryTest, SnapIgnoredForNmc) {
 }
 
 TEST_F(Mg4BatteryTest, SnapGivesUpWhenCold) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   warmup_bulk();
   // Reaching absorption at exactly 5C: outside the window, so give up rather
@@ -894,6 +910,7 @@ TEST_F(Mg4BatteryTest, SnapGivesUpWhenCold) {
 }
 
 TEST_F(Mg4BatteryTest, SnapColdBeforeAbsorptionStillAttempts) {
+  NEEDS_DRIVE_SNAP();
   // Cold while still in bulk doesn't count against the attempt: the pack
   // warms up during the charge and snaps once it reaches absorption.
   identify_as_51kwh_lfp();
@@ -908,6 +925,7 @@ TEST_F(Mg4BatteryTest, SnapColdBeforeAbsorptionStillAttempts) {
 }
 
 TEST_F(Mg4BatteryTest, SnapGivesUpWhenHotMidAbsorption) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   warmup_bulk();
   bms_chg_counts = 0;
@@ -921,6 +939,7 @@ TEST_F(Mg4BatteryTest, SnapGivesUpWhenHotMidAbsorption) {
 }
 
 TEST_F(Mg4BatteryTest, SnapSkippedWhenSocAlreadyHigh) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   warmup_bulk();
   // Highest cell in the knee but BMS already at 99%: no drift, skip straight
@@ -1385,6 +1404,7 @@ TEST_F(Mg4BatteryTest, BmsFrameMissingChargeSubframeIsIgnored) {
 }
 
 TEST_F(Mg4BatteryTest, SnapClampOverridesBmsChargeCut) {
+  NEEDS_DRIVE_SNAP();
   // snap.log: the BMS drops its charge limit from ~58kW straight to 0 once
   // the highest cell reaches 3700mV, short of SNAP_OVER_MV. The snap's 2A
   // clamp must keep charging through that, then defer to the BMS once done.
@@ -1411,6 +1431,7 @@ TEST_F(Mg4BatteryTest, SnapClampDoesNotOverrideBmsBeforeAbsorption) {
 }
 
 TEST_F(Mg4BatteryTest, SnapOverridesBmsOnlyNearTheCliff) {
+  NEEDS_DRIVE_SNAP();
   // In latched absorption but below SNAP_BMS_OVERRIDE_MV, a BMS cut is for
   // some other reason and must be respected; from there on the clamp wins.
   identify_as_51kwh_lfp();
@@ -1429,6 +1450,7 @@ TEST_F(Mg4BatteryTest, SnapOverridesBmsOnlyNearTheCliff) {
 }
 
 TEST_F(Mg4BatteryTest, SnapGivesUpAfterAbsorbTimeout) {
+  NEEDS_DRIVE_SNAP();
   // Hovering just under SNAP_OVER_MV at 2A (as in snap.log, at 3748-3749mV):
   // neither the over-voltage timer nor the min-current exit fires, so the
   // absorption timeout must end the override.
@@ -1446,6 +1468,7 @@ TEST_F(Mg4BatteryTest, SnapGivesUpAfterAbsorbTimeout) {
 }
 
 TEST_F(Mg4BatteryTest, SnapOverTimerNotRestartedByDips) {
+  NEEDS_DRIVE_SNAP();
   identify_as_51kwh_lfp();
   warmup_bulk();
   bms_chg_counts = 0;
@@ -1708,18 +1731,18 @@ TEST_F(Mg4BatteryTest, SummaryCellSocImbalanceFromPage1) {
   EXPECT_NE(html.find("Pack SoC: 95% (snapshot 42)"), std::string::npos);
 }
 
-TEST_F(Mg4BatteryTest, BalancingGateDecodesPage7) {
+TEST_F(Mg4BatteryTest, BalancingGateDecodesPage6) {
   std::string html = battery->get_uds_info_html().c_str();
   EXPECT_NE(html.find("Balancing gate (0xB0E5)</h3>N/A"), std::string::npos);
 
   send_b0e5(battery, 2, 11, 22, 55);
   html = battery->get_uds_info_html().c_str();
-  EXPECT_NE(html.find("Waiting for page 7"), std::string::npos);
+  EXPECT_NE(html.find("Waiting for page 6"), std::string::npos);
   EXPECT_NE(html.find("page 2: 11 22 0 0 55"), std::string::npos);
 
   EXPECT_NE(html.find("Sleep before this wake: N/A"), std::string::npos);
 
-  send_b0e5(battery, 7, 7200, 1, 7300);
+  send_b0e5(battery, 6, 7200, 1, 7300);
   html = battery->get_uds_info_html().c_str();
   EXPECT_NE(html.find("Sleep before this wake: 2h00m00s (valid"), std::string::npos);
   EXPECT_NE(html.find("Rest time: 2h01m40s (>= 30 min)"), std::string::npos);
@@ -1729,7 +1752,7 @@ TEST_F(Mg4BatteryTest, BalancingGateDecodesPage7) {
   battery->handle_pid(0xB0E5, 0, short_data, sizeof(short_data));
   send_b0e5(battery, 9, 1, 1, 1);
   EXPECT_EQ(battery->bal_status_polls, 3u);
-  EXPECT_EQ(battery->bal_page[6][0], 7200u);
+  EXPECT_EQ(battery->bal_page[5][0], 7200u);
 }
 
 // ---- Balance cycle ----
@@ -1812,9 +1835,9 @@ TEST_F(Mg4BalCycleTest, SleepsFixedDelayThenHoldsOpenUntilDone) {
   for (const auto& sig : sent_08a()) {
     ASSERT_EQ(sig, (Sig08a{0x00, 0x00, 0x00}));
   }
-  EXPECT_NE(info_html().find("Balance cycle: awake, waiting for 0xB0E5 page 7"), std::string::npos);
+  EXPECT_NE(info_html().find("Balance cycle: awake, waiting for 0xB0E5 page 6"), std::string::npos);
 
-  send_b0e5(battery, 7, 2100, 1, 2160);
+  send_b0e5(battery, 6, 2100, 1, 2160);
   step_10ms(1);
   EXPECT_NE(info_html().find("Balance cycle: sleep accepted, waiting for a full 0x689 sweep"), std::string::npos);
 
@@ -1837,7 +1860,7 @@ TEST_F(Mg4BalCycleTest, SleepsFixedDelayThenHoldsOpenUntilDone) {
 
 TEST_F(Mg4BalCycleTest, RejectedSleepEndsCycle) {
   cycle_to_hold();
-  send_b0e5(battery, 7, 100, 1, 160);
+  send_b0e5(battery, 6, 100, 1, 160);
   step_10ms(1);
   EXPECT_EQ(battery->contactorState, CS::WAITING_FOR_PACK);
   EXPECT_NE(result().find("Last balance cycle: sleep not accepted (BMS slept 100s, valid flag 1)"), std::string::npos);
@@ -1845,7 +1868,7 @@ TEST_F(Mg4BalCycleTest, RejectedSleepEndsCycle) {
 
 TEST_F(Mg4BalCycleTest, InvalidSleepFlagEndsCycle) {
   cycle_to_hold();
-  send_b0e5(battery, 7, 2100, 0, 2160);
+  send_b0e5(battery, 6, 2100, 0, 2160);
   step_10ms(1);
   EXPECT_NE(result().find("sleep not accepted (BMS slept 2100s, valid flag 0)"), std::string::npos);
 }
@@ -1854,7 +1877,7 @@ TEST_F(Mg4BalCycleTest, NothingPlannedAtMidSoc) {
   identify_as_51kwh_lfp();
   cycle_to_hold();
   tick_1s(3300, 3290, 0, 3300, 500);
-  send_b0e5(battery, 7, 2100, 1, 2160);
+  send_b0e5(battery, 6, 2100, 1, 2160);
   sweep([](uint8_t) { return 0; });
   step_10ms(1);
   EXPECT_EQ(battery->contactorState, CS::WAITING_FOR_PACK);
@@ -1865,7 +1888,7 @@ TEST_F(Mg4BalCycleTest, ReportsPauseWhenRemainingStopsFalling) {
   cycle_to_hold();
   tick_1s(3800, 3790, 0, 3900, 50);  // 5% SoC
   send_15b_fd(3, 50);
-  send_b0e5(battery, 7, 2100, 1, 2160);
+  send_b0e5(battery, 6, 2100, 1, 2160);
   for (int i = 0; i < 3; i++) {
     sweep([](uint8_t c) { return c == 5 ? 400 : 0; });
     step_10ms(1);
@@ -1969,7 +1992,7 @@ TEST_F(Mg4BalCycleTest, ShutdownAbortEndsCycle) {
 
 TEST_F(Mg4BalCycleTest, HoldEndsAtTimeLimit) {
   cycle_to_hold();
-  send_b0e5(battery, 7, 2100, 1, 2160);
+  send_b0e5(battery, 6, 2100, 1, 2160);
   run_ms(TestableMg4Battery::BAL_HOLD_MAX_MS - 60000);
   EXPECT_EQ(battery->contactorState, CS::BAL_HOLD);
   run_ms(60000);
@@ -1977,3 +2000,242 @@ TEST_F(Mg4BalCycleTest, HoldEndsAtTimeLimit) {
   EXPECT_EQ(battery->contactorState, CS::CLOSING);
   EXPECT_NE(info_html().find("Last balance cycle: time limit (13h)"), std::string::npos);
 }
+
+#ifndef MG4_AC_SNAP
+// ---- SoC correction from the cell voltages ----
+
+class Mg4SocFixTest : public Mg4SleepTest {
+ protected:
+  uint16_t soc = 500;           // what the BMS reports, 0.1%
+  uint16_t relearn_soc = 1000;  // what a 0xB094 re-learn makes it
+  bool refuse = false;
+  bool ignore = false;           // accept the write but keep the old SoC
+  std::vector<uint16_t> writes;  // DIDs written
+
+  void SetUp() override {
+    Mg4SleepTest::SetUp();
+    identify_as_51kwh_lfp();
+    send_12c(3300, 3295, 0, 3430);
+    send_15b_fd(7, soc);
+    step_10ms(3);
+    ASSERT_EQ(battery->contactorState, CS::CLOSED);
+    clear_transmitted_frames();
+  }
+
+  void reply(std::vector<uint8_t> payload) {
+    CAN_frame f;
+    memset(&f, 0xAA, sizeof(f));
+    f.ID = 0x7ED;
+    f.FD = true;
+    f.ext_ID = false;
+    f.DLC = 8;
+    f.data.u8[0] = (uint8_t)payload.size();
+    std::copy(payload.begin(), payload.end(), &f.data.u8[1]);
+    battery->handle_incoming_can_frame(f);
+  }
+
+  // Answer the session and write requests as the BMS does.
+  void answer_uds() {
+    const std::vector<CAN_frame> sent = get_transmitted_frames();
+    clear_transmitted_frames();
+    for (const auto& f : sent) {
+      if (f.ID != 0x7E5) {
+        continue;
+      }
+      const uint8_t* d = f.data.u8;
+      if (d[1] == 0x10) {
+        reply({0x50, d[2], 0x00, 0x32, 0x01, 0xF4});
+      } else if (d[1] == 0x2E) {
+        const uint16_t did = (uint16_t)(d[2] << 8 | d[3]);
+        writes.push_back(did);
+        if (refuse) {
+          reply({0x7F, 0x2E, 0x22});
+          continue;
+        }
+        if (!ignore) {
+          soc = did == 0xB046 ? (uint16_t)(d[4] << 8 | d[5]) : relearn_soc;
+        }
+        reply({0x7F, 0x2E, 0x78});
+        reply({0x6E, d[2], d[3]});
+      }
+    }
+  }
+
+  void seconds(int n, uint16_t cell_max_mV, uint16_t cell_min_mV, int16_t current_dA, int16_t temp_dC = 250) {
+    for (int i = 0; i < n; i++) {
+      tick_1s(cell_max_mV, cell_min_mV, current_dA, 3500, soc, temp_dC);
+      for (int k = 0; k < 20; k++) {
+        step_10ms(5);
+        answer_uds();
+      }
+    }
+  }
+  uint32_t charge_W() { return datalayer.battery.status.max_charge_power_W; }
+  uint16_t reported() { return datalayer.battery.status.real_soc; }
+};
+
+TEST_F(Mg4SocFixTest, TopLowRelearnsAndStopsCharge) {
+  soc = 605;
+  seconds(5, 3490, 3480, 200);
+  EXPECT_EQ(charge_W(), 30000u);
+  seconds(1, 3525, 3480, 200);  // half way down the taper
+  EXPECT_GT(charge_W(), 14000u);
+  EXPECT_LT(charge_W(), 17000u);
+  seconds(29, 3550, 3480, 10);
+  EXPECT_EQ(charge_W(), 350u);  // 1A
+  EXPECT_TRUE(writes.empty());
+  seconds(5, 3550, 3480, 10);
+  EXPECT_EQ(writes, std::vector<uint16_t>{0xB094});
+  EXPECT_EQ(soc, 1000);
+  EXPECT_EQ(charge_W(), 0u);
+  EXPECT_EQ(reported(), 10000);
+  EXPECT_NE(info_html().find("cells full, BMS low: 60.50% -> 100.00%"), std::string::npos);
+  // One write per charge, and a full BMS stays believed as the cells relax.
+  seconds(400, 3400, 3380, 0);
+  EXPECT_EQ(reported(), 10000);
+  EXPECT_EQ(writes.size(), 1u);
+}
+
+TEST_F(Mg4SocFixTest, TopVoltageAtHighCurrentIsNotFull) {
+  soc = 600;
+  seconds(100, 3560, 3500, 300);
+  EXPECT_TRUE(writes.empty());
+  EXPECT_EQ(reported(), 6000);
+  EXPECT_EQ(charge_W(), 350u);
+}
+
+TEST_F(Mg4SocFixTest, TopSettlesWhenInverterStopsAtOneAmp) {
+  soc = 600;
+  seconds(1, 3552, 3500, 100);
+  seconds(119, 3480, 3440, 0);
+  EXPECT_TRUE(writes.empty());
+  seconds(5, 3480, 3440, 0);
+  EXPECT_EQ(writes, std::vector<uint16_t>{0xB094});
+}
+
+TEST_F(Mg4SocFixTest, TopAlreadyRightWritesNothing) {
+  soc = 975;
+  seconds(40, 3555, 3500, 10);
+  EXPECT_TRUE(writes.empty());  // keeps the per-cell spread
+  EXPECT_EQ(reported(), 10000);
+  EXPECT_EQ(charge_W(), 0u);
+  seconds(1, 3440, 3400, -100);
+  EXPECT_EQ(reported(), 9750);
+}
+
+TEST_F(Mg4SocFixTest, TopCutsChargeWellBelowRelearnLimit) {
+  soc = 600;
+  seconds(2, 3600, 3500, 10);
+  EXPECT_EQ(charge_W(), 0u);
+  seconds(2, 3585, 3500, 0);
+  EXPECT_EQ(charge_W(), 0u);
+  seconds(2, 3579, 3500, 0);
+  EXPECT_EQ(charge_W(), 350u);
+}
+
+TEST_F(Mg4SocFixTest, TopSkippedWhenCold) {
+  soc = 600;
+  seconds(60, 3555, 3500, 10, 40);
+  EXPECT_TRUE(writes.empty());
+  EXPECT_EQ(charge_W(), 0u);
+}
+
+TEST_F(Mg4SocFixTest, TopGivesUpAfterRefusals) {
+  soc = 600;
+  refuse = true;
+  seconds(600, 3555, 3500, 10);
+  EXPECT_EQ(writes.size(), 3u);
+  EXPECT_EQ(charge_W(), 0u);
+  EXPECT_NE(info_html().find("failed, conditions not correct (NRC 22)"), std::string::npos);
+}
+
+TEST_F(Mg4SocFixTest, AcceptedWriteWithoutEffectIsAFailure) {
+  soc = 600;
+  ignore = true;
+  seconds(50, 3555, 3500, 10);
+  EXPECT_EQ(writes.size(), 1u);
+  EXPECT_NE(info_html().find("accepted, but the BMS still reads 60.00%"), std::string::npos);
+}
+
+TEST_F(Mg4SocFixTest, TopHighStepsDownRepeatedlyThenReachesFull) {
+  soc = 1000;
+  seconds(299, 3338, 3330, 0);
+  EXPECT_TRUE(writes.empty());
+  EXPECT_EQ(reported(), 9900);  // the cells don't back up 100%
+  seconds(5, 3338, 3330, 0);
+  EXPECT_EQ(writes, std::vector<uint16_t>{0xB046});
+  EXPECT_EQ(soc, 950);
+  EXPECT_EQ(reported(), 9900);  // no sawtooth
+  // Counts back up while charging: another step.
+  soc = 992;
+  seconds(65, 3350, 3340, 60);
+  EXPECT_EQ(writes, (std::vector<uint16_t>{0xB046, 0xB046}));
+  EXPECT_EQ(soc, 950);
+  // The cells reach the top with the BMS at 96%: corrected upwards.
+  soc = 960;
+  seconds(90, 3552, 3500, 10);
+  EXPECT_EQ(writes, (std::vector<uint16_t>{0xB046, 0xB046, 0xB094}));
+  EXPECT_EQ(reported(), 10000);
+}
+
+TEST_F(Mg4SocFixTest, ReportHoldEndsOnDischarge) {
+  soc = 1000;
+  seconds(305, 3338, 3330, 0);
+  ASSERT_EQ(soc, 950);
+  soc = 919;
+  seconds(1, 3300, 3290, -100);
+  EXPECT_EQ(reported(), 9190);
+}
+
+TEST_F(Mg4SocFixTest, TopHighLeavesGenuinelyFullPackAlone) {
+  soc = 995;
+  seconds(400, 3365, 3350, 0);    // rested at 99%
+  seconds(200, 3430, 3400, 100);  // charging on the knee
+  EXPECT_TRUE(writes.empty());
+}
+
+TEST_F(Mg4SocFixTest, BottomHighRelearnsOncePerVisit) {
+  soc = 400;
+  relearn_soc = 49;
+  seconds(59, 3210, 3190, -30);
+  EXPECT_TRUE(writes.empty());
+  seconds(5, 3210, 3190, -30);
+  EXPECT_EQ(writes, std::vector<uint16_t>{0xB094});
+  EXPECT_EQ(reported(), 490);
+}
+
+TEST_F(Mg4SocFixTest, BottomHighIgnoresSagAndDoesNotLoop) {
+  soc = 400;
+  relearn_soc = 350;  // one weak cell: the re-learn can't bring the pack down
+  seconds(200, 3200, 3150, -300);
+  EXPECT_TRUE(writes.empty());
+  seconds(400, 3300, 3190, -30);
+  EXPECT_EQ(writes.size(), 1u);
+}
+
+TEST_F(Mg4SocFixTest, BottomLowRelearnsOnlyAtRest) {
+  soc = 50;
+  relearn_soc = 254;
+  seconds(400, 3300, 3295, -50);
+  EXPECT_TRUE(writes.empty());
+  seconds(305, 3300, 3295, 0);
+  EXPECT_EQ(writes, std::vector<uint16_t>{0xB094});
+  EXPECT_EQ(reported(), 2540);
+}
+
+TEST_F(Mg4SocFixTest, NothingOnThePlateau) {
+  soc = 800;
+  seconds(400, 3320, 3310, 0);
+  soc = 200;
+  seconds(400, 3320, 3310, 100);
+  EXPECT_TRUE(writes.empty());
+}
+
+TEST_F(Mg4SocFixTest, NmcIsLeftAlone) {
+  datalayer.battery.info.chemistry = battery_chemistry_enum::NMC;
+  soc = 1000;
+  seconds(400, 3338, 3330, 0);
+  EXPECT_TRUE(writes.empty());
+  EXPECT_EQ(reported(), 10000);
+}
+#endif  // MG4_AC_SNAP

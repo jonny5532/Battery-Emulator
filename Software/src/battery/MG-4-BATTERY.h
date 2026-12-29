@@ -2,6 +2,11 @@
 
 #include "UdsCanBattery.h"
 
+// How an LFP pack's SoC is corrected at the top of a charge. By default the BMS's SoC is written
+// over UDS from the cell voltages (see "SoC correction" below). Uncomment to go back to the older
+// method, which switches the BMS from drive to AC charge mode to get its own reset to 100%.
+//#define MG4_AC_SNAP
+
 class Mg4Battery : public UdsCanBattery {
  public:
   virtual void setup(void);
@@ -156,11 +161,11 @@ class Mg4Battery : public UdsCanBattery {
   // that falls from 3.0% at 1 min rest to 1.0% at 60 min. Mid-SoC packs never
   // balance. So the cycle is: graceful shutdown, BAL_CYCLE_SLEEP_MS from the
   // BMS going silent, wake, then BAL_HOLD (open levels, limits 0) while any
-  // cell has 0x689 minutes left. 0xB0E5 page 7 confirms the sleep counted.
+  // cell has 0x689 minutes left. 0xB0E5 page 6 confirms the sleep counted.
   // Not persisted: a reboot mid-cycle starts up into the normal logic.
   static constexpr unsigned long BAL_CYCLE_SLEEP_MS = 35UL * 60 * 1000;
   static constexpr unsigned long BAL_HOLD_MAX_MS = 13UL * 60 * 60 * 1000;  // 12h target cap plus margin
-  // Page 7 must report a valid sleep of at least this long.
+  // Page 6 must report a valid sleep of at least this long.
   static constexpr uint32_t BAL_SLEEP_ACCEPT_S = BAL_CYCLE_SLEEP_MS / 1000 * 9 / 10;
   // End the cycle if the BMS keeps talking this long after shutdown (or a self-wake).
   static constexpr unsigned long BAL_SILENCE_TIMEOUT_MS = 10UL * 60 * 1000;
@@ -181,7 +186,7 @@ class Mg4Battery : public UdsCanBattery {
   unsigned long bal_wake_at_ms = 0;
   unsigned long bal_noisy_since_ms = 0;  // when the BMS last started talking while asleep
   unsigned long bal_hold_start_ms = 0;
-  bool bal_sleep_checked = false;  // 0xB0E5 page 7 accepted
+  bool bal_sleep_checked = false;  // 0xB0E5 page 6 accepted
   uint32_t bal_hold_sweeps = 0;    // bal_sweep_count when BAL_HOLD began / last handled
   bool bal_hold_have_sum = false;  // a full sweep has been seen in this hold
   uint32_t bal_hold_prev_sum = 0;
@@ -214,7 +219,7 @@ class Mg4Battery : public UdsCanBattery {
   enum Mg4UdsState : uint16_t {
     RELEARN_START = 1,
     RELEARN_SESSION,  // 10 03
-    RELEARN_WRITE,    // 2E B0 94 01 00
+    RELEARN_WRITE,    // 2E B0 94 01 00, or 2E B0 46 <SoC> (see start_soc_write)
   };
   enum class Relearn : uint8_t { IDLE, RUNNING, DONE, FAILED };
   static constexpr uint16_t RELEARN_DID = 0xB094;
@@ -222,6 +227,7 @@ class Mg4Battery : public UdsCanBattery {
   static constexpr uint16_t RELEARN_MIN_CELL_MV = 1500;
   static constexpr uint16_t RELEARN_OCV_FULL_MV = 3419;     // reads 100 % from here up
   static constexpr uint16_t RELEARN_PLATEAU_TOP_MV = 3342;  // 97 %; below it the curve is (nearly) flat
+  static constexpr uint16_t RELEARN_LOWER_KNEE_MV = 3290;   // below here it is steep again
   static constexpr uint16_t RELEARN_SESSION_TIMEOUT = 20;   // 100ms ticks
   static constexpr uint16_t RELEARN_WRITE_TIMEOUT = 30;     // per 78 (response pending), 100ms ticks
   // Set from the web task, consumed by relearn_tick().
@@ -231,6 +237,19 @@ class Mg4Battery : public UdsCanBattery {
   uint16_t relearn_max_mV = 0;      // cell max / min when it was sent
   uint16_t relearn_min_mV = 0;
   char relearn_result[160] = {0};
+
+  // The two UDS writes that change the BMS's SoC share one sequence (session, then write): the
+  // re-learn above, and DID 0xB046, which sets the pack SoC (0.1 %/bit) directly. 0xB046 also sets
+  // every per-cell SoC to that value, so it wipes the spread that balancing needs.
+  static constexpr uint16_t SET_SOC_DID = 0xB046;
+  static constexpr uint16_t RELEARN_VALUE = 0x0100;
+  uint16_t soc_write_did = RELEARN_DID;
+  uint16_t soc_write_value = RELEARN_VALUE;
+  Relearn soc_write_state = Relearn::IDLE;  // the last write, either DID
+  char soc_write_error[96] = {0};           // why it failed
+  bool start_soc_write(uint16_t did, uint16_t value);
+  bool start_relearn(unsigned long now_ms, uint16_t max_mV, uint16_t min_mV);
+  void soc_write_finish(bool ok, const char* fmt, ...);
 
   void relearn_tick(unsigned long now_ms);
   void relearn_finish(bool ok, const char* fmt, ...);
@@ -343,6 +362,11 @@ class Mg4Battery : public UdsCanBattery {
   bool snap_should_force_soc();
   int32_t snap_clamp_power_W();
 
+  // The 3.75V drive-mode snap above, for BMS firmware that resets its SoC in drive. Off: replaced
+  // by the AC-switch snap or the SoC correction below.
+  static constexpr bool SNAP_IN_DRIVE = false;
+
+#ifdef MG4_AC_SNAP
   // ---- SoC snap via a drive -> AC switch (BMS firmware 43A12430R9) ----
   // This firmware only resets its SoC to 100% in a charge mode, never in drive. Its AC charge
   // manager declares the charge complete once max cell >= ~3.64V (3.6383V + 0.93mV/A) with the
@@ -382,7 +406,6 @@ class Mg4Battery : public UdsCanBattery {
   //   waiting at 1A.
   // - After success or giving up, charge is tapered to stop at SNAP_AC_TRIGGER_MV until cell max
   //   falls below SNAP_RESET_MV, which re-arms.
-  static constexpr bool SNAP_VIA_AC_SWITCH = true;  // false: the drive-mode 3.75V snap above
   static constexpr int32_t SNAP_AC_TRIGGER_MV = 3645;
   static constexpr int32_t SNAP_AC_HOLD_MAX_MV = 3655;
   static constexpr int32_t SNAP_AC_RESUME_MV = 3650;
@@ -464,6 +487,121 @@ class Mg4Battery : public UdsCanBattery {
   const char* acsnap_label() const;
   void render_acsnap_html(String& html);
   static constexpr uint32_t ACSNAP_HTML_BUDGET = 256;
+#else
+  // ---- SoC correction from the cell voltages (LFP) ----
+  // The BMS counts coulombs, and on LFP it drifts badly both ways. The cell voltage only says
+  // much about the SoC near the two ends, so there are four corrections, each a UDS write that
+  // works in drive with the contactors closed (measured by emulating BMS firmware 43A12430R9):
+  //
+  // - TOP_LOW, cells full but the BMS reads low: re-learn (0xB094), which reads 100% with the
+  //   highest cell >= 3.419V and the lowest >= ~3.306V. The charge limit tapers from
+  //   SOCFIX_TAPER_MV to SOCFIX_HOLD_DA at SOCFIX_TOP_MV, and "full" is SOCFIX_TOP_HOLD_S there at
+  //   low current. An inverter that can't hold 1A stops and lets the cells relax, so staying
+  //   above SOCFIX_REARM_MV for SOCFIX_TOP_SETTLE_S after reaching SOCFIX_TOP_MV counts too.
+  //   Charge then stops at SOCFIX_TOP_MV until the cells fall below SOCFIX_REARM_MV.
+  // - TOP_HIGH, the BMS reads full but the cells aren't: it cuts its charge limit to 0, so the
+  //   pack could never reach the top to be corrected. Set its SoC (0xB046) down to
+  //   SOCFIX_STEP_CP, and again each time it counts back up, until the cells get to
+  //   SOCFIX_TOP_MV. The re-learn is no use here: the OCV curve is flat (true 85% read 64%).
+  //   Under charge the cells sit above their OCV, so below SOCFIX_NOT_FULL_MV (99%) is conclusive;
+  //   at rest they must be off the knee altogether (97%) for longer.
+  // - BOTTOM_HIGH, cells nearly empty but the BMS reads high: re-learn. Sag under load makes it
+  //   read slightly low, the safe side.
+  // - BOTTOM_LOW, the BMS reads nearly empty but the rested cells aren't: re-learn. It reads low
+  //   (true 40% read 25%) but frees the energy until the next full charge.
+  //
+  // Between those voltages nothing is done: a few mV there are worth tens of %. Every write
+  // changes the per-cell SoCs that balancing is planned from, so small errors are left alone.
+  enum class SocFix : uint8_t { NONE, TOP_LOW, TOP_HIGH, BOTTOM_HIGH, BOTTOM_LOW };
+  enum class SocFixState : uint8_t {
+    WATCHING,
+    WRITING,    // UDS write in progress
+    VERIFYING,  // accepted, waiting for the BMS to report the new SoC
+  };
+
+  static constexpr int32_t SOCFIX_TAPER_MV = 3500;
+  static constexpr int32_t SOCFIX_TOP_MV = 3550;
+  static constexpr int32_t SOCFIX_TOP_HYST_MV = 10;
+  static constexpr int32_t SOCFIX_CUT_MV = 3600;     // no charge at all from here...
+  static constexpr int32_t SOCFIX_RESUME_MV = 3580;  // ...until below this
+  static constexpr int32_t SOCFIX_REARM_MV = 3450;
+  static constexpr int32_t SOCFIX_HOLD_DA = 10;   // 1A requested at the top
+  static constexpr int32_t SOCFIX_QUIET_DA = 30;  // measured current that counts as holding
+  static constexpr int32_t SOCFIX_TOP_HOLD_S = 30;
+  static constexpr int32_t SOCFIX_TOP_SETTLE_S = 120;
+  static constexpr int32_t SOCFIX_TOP_MAX_S = 30 * 60;  // give up on the current ever going quiet
+
+  static constexpr uint16_t SOCFIX_FULL_CP = 9900;  // the BMS claims full from here
+  static constexpr uint16_t SOCFIX_GOOD_CP = 9700;  // near enough to full, not worth a write
+  static constexpr uint16_t SOCFIX_STEP_CP = 9500;
+  static constexpr uint16_t SOCFIX_HOLD_MIN_CP = 9200;  // stop reporting 99% once discharged to here
+  static constexpr int32_t SOCFIX_NOT_FULL_MV = 3360;
+  static constexpr int32_t SOCFIX_NOT_FULL_REST_MV = 3342;
+  static constexpr int32_t SOCFIX_FULLISH_MV = 3400;  // a "full" BMS is believed from here up
+  static constexpr int32_t SOCFIX_CHARGING_DA = 20;
+
+  static constexpr int32_t SOCFIX_EMPTY_MV = 3200;  // ~8%
+  static constexpr int32_t SOCFIX_EMPTY_DA = 50;
+  static constexpr uint16_t SOCFIX_EMPTY_CP = 1500;
+  static constexpr int32_t SOCFIX_NOT_EMPTY_MV = 3250;  // ~15%
+  static constexpr uint16_t SOCFIX_NOT_EMPTY_CP = 800;
+  static constexpr int32_t SOCFIX_LEFT_EMPTY_MV = 3290;
+
+  static constexpr int32_t SOCFIX_REST_DA = 10;
+  static constexpr int32_t SOCFIX_LOAD_S = 60;   // condition held, with current flowing
+  static constexpr int32_t SOCFIX_REST_S = 300;  // condition held at rest: the cells must relax
+  static constexpr int32_t SOCFIX_MIN_TEMP_DC = 50;
+  static constexpr int32_t SOCFIX_MAX_TEMP_DC = 450;
+
+  static constexpr uint16_t SOCFIX_MIN_CHANGE_CP = 300;  // a bottom correction must move it this far
+  static constexpr int32_t SOCFIX_WRITE_MAX_S = 60;
+  static constexpr int32_t SOCFIX_VERIFY_S = 10;
+  static constexpr int32_t SOCFIX_COOLDOWN_S = 60;         // between writes
+  static constexpr int32_t SOCFIX_FAIL_COOLDOWN_S = 3600;  // after SOCFIX_MAX_FAILS in a row
+  static constexpr uint8_t SOCFIX_MAX_FAILS = 3;
+
+  SocFixState socfix_state = SocFixState::WATCHING;
+  SocFix socfix_kind = SocFix::NONE;  // the correction in progress, or the last one
+  int32_t socfix_state_s = 0;
+  int32_t socfix_cooldown_s = 0;
+  uint8_t socfix_fails = 0;  // in a row
+  uint16_t socfix_before_cp = 0;
+  uint32_t socfix_count = 0;  // corrections made since startup
+  // Seconds each condition has held.
+  int32_t socfix_high_charge_s = 0;
+  int32_t socfix_high_rest_s = 0;
+  int32_t socfix_empty_s = 0;
+  int32_t socfix_not_empty_s = 0;
+  // Top of charge, all cleared below SOCFIX_REARM_MV.
+  bool socfix_top_reached = false;  // a cell got to SOCFIX_TOP_MV
+  bool socfix_top_full = false;     // held there long enough: full, whatever the BMS says
+  bool socfix_top_done = false;     // corrected, not needed or given up: charge stops
+  int32_t socfix_top_s = 0;
+  int32_t socfix_top_hold_s = 0;
+  int32_t socfix_top_settle_s = 0;
+  bool socfix_cut = false;
+  // The BMS's "full" was confirmed by the cells, and it hasn't been discharged much since.
+  bool socfix_full_trusted = false;
+  // Stepping the BMS down: report 99% rather than the sawtooth.
+  bool socfix_report_hold = false;
+  // One try per visit to the bottom, in case the re-learn can't move the SoC enough.
+  bool socfix_empty_tried = false;
+  bool socfix_not_empty_tried = false;
+  char socfix_result[128] = {0};
+
+  void socfix_tick();
+  void socfix_top_tick(bool ready);
+  void socfix_write(SocFix kind);
+  void socfix_write_tick();
+  void socfix_failed(const char* why);
+  int32_t socfix_limit_W(int32_t upstream_W);  // upstream_W: the limit so far; < 0: no clamp
+  static const char* socfix_label(SocFix kind);
+  void render_socfix_html(String& html);
+  static constexpr uint32_t SOCFIX_HTML_BUDGET = 320;
+#endif
+
+  // The SoC to report: the BMS's, unless the cells say otherwise at the top.
+  uint16_t reported_soc();
 
   // ---- Per-cell balancing remaining time ----
   // The BMS debug stream on 0x689 carries a 50-slot multiplex (payload byte 0
@@ -546,7 +684,7 @@ class Mg4Battery : public UdsCanBattery {
   // word 3 / word 4 = the highest / lowest per-cell SoC (%), word 5 = pack SoC
   // (%). The per-cell max - min is the spread that top-of-charge balancing
   // needs >= 1 %.
-  // Page 7 carries the inputs that gate new balancing decisions: word 1 = how
+  // Page 6 carries the inputs that gate new balancing decisions: word 1 = how
   // long the BMS slept before this wake (s, from its RTC; balancing needs a
   // valid sleep of 2 s .. ~1 year), word 2 = 1 with a valid sleep (0 seen
   // without one), word 3 = SoC % gained while charging in the previous
@@ -559,7 +697,7 @@ class Mg4Battery : public UdsCanBattery {
   static constexpr uint8_t BAL_STATUS_PAGES = 7;
   static constexpr uint8_t BAL_STATUS_WORDS = 5;  // after the page number
   static constexpr uint8_t BAL_CELL_SOC_PAGE = 1;
-  static constexpr uint8_t BAL_GATE_PAGE = 7;
+  static constexpr uint8_t BAL_GATE_PAGE = 6;
   static constexpr uint32_t BAL_MIN_SLEEP_S = 2;
   static constexpr uint32_t BAL_TOP_REST_S = 30 * 60;
   static constexpr uint32_t BAL_TOP_SPREAD_PCT = 1;

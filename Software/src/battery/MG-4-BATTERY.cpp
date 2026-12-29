@@ -328,6 +328,7 @@ int32_t Mg4Battery::snap_clamp_power_W() {
   return w > 0 ? w : 0;
 }
 
+#ifdef MG4_AC_SNAP
 // ---- SoC snap via a drive -> AC switch (see MG-4-BATTERY.h) ----
 
 const char* Mg4Battery::acsnap_label() const {
@@ -594,6 +595,316 @@ void Mg4Battery::render_acsnap_html(String& html) {
            acsnap_result[0] ? "<br>Last: " : "", acsnap_result);
   html += buf;
 }
+#else
+// ---- SoC correction from the cell voltages (see MG-4-BATTERY.h) ----
+
+const char* Mg4Battery::socfix_label(SocFix kind) {
+  switch (kind) {
+    case SocFix::NONE:
+      return "none";
+    case SocFix::TOP_LOW:
+      return "cells full, BMS low";
+    case SocFix::TOP_HIGH:
+      return "BMS full, cells not";
+    case SocFix::BOTTOM_HIGH:
+      return "cells nearly empty, BMS high";
+    case SocFix::BOTTOM_LOW:
+      return "BMS nearly empty, cells not";
+  }
+  return "?";
+}
+
+void Mg4Battery::socfix_write(SocFix kind) {
+  const uint16_t max_mV = datalayer.battery.status.cell_max_voltage_mV;
+  const uint16_t min_mV = datalayer.battery.status.cell_min_voltage_mV;
+  // 0xB046 takes the BMS's internal SoC, which reads within 0.2% of the 0x15B one we use up here.
+  const bool started = kind == SocFix::TOP_HIGH ? start_soc_write(SET_SOC_DID, SOCFIX_STEP_CP / 10)
+                                                : start_relearn(last_tick_ms, max_mV, min_mV);
+  if (!started) {
+    return;  // another UDS request is queued: try again next second
+  }
+  socfix_kind = kind;
+  socfix_before_cp = bms_soc_centipercent;
+  socfix_state = SocFixState::WRITING;
+  socfix_state_s = 0;
+  if (kind == SocFix::BOTTOM_HIGH) {
+    socfix_empty_tried = true;
+  } else if (kind == SocFix::BOTTOM_LOW) {
+    socfix_not_empty_tried = true;
+  }
+  socfix_high_charge_s = 0;
+  socfix_high_rest_s = 0;
+  socfix_empty_s = 0;
+  socfix_not_empty_s = 0;
+  logging.printf("[MG4] SoC correction (%s): BMS %u.%02u%%, cells %u-%u mV\n", socfix_label(kind),
+                 socfix_before_cp / 100, socfix_before_cp % 100, min_mV, max_mV);
+}
+
+void Mg4Battery::socfix_failed(const char* why) {
+  socfix_state = SocFixState::WATCHING;
+  if (socfix_fails < 255) {
+    socfix_fails++;
+  }
+  const bool give_up = socfix_fails >= SOCFIX_MAX_FAILS;
+  socfix_cooldown_s = give_up ? SOCFIX_FAIL_COOLDOWN_S : SOCFIX_COOLDOWN_S;
+  if (give_up && socfix_kind == SocFix::TOP_LOW) {
+    socfix_top_done = true;
+  }
+  snprintf(socfix_result, sizeof(socfix_result), "%s: failed, %s", socfix_label(socfix_kind), why);
+  logging.printf("[MG4] SoC correction %s\n", socfix_result);
+}
+
+// Follows a write through to the BMS reporting the new SoC.
+void Mg4Battery::socfix_write_tick() {
+  socfix_state_s++;
+  if (socfix_state == SocFixState::WRITING) {
+    if (soc_write_state == Relearn::DONE) {
+      socfix_state = SocFixState::VERIFYING;
+      socfix_state_s = 0;
+    } else if (soc_write_state == Relearn::FAILED) {
+      socfix_failed(soc_write_error);
+    } else if (socfix_state_s >= SOCFIX_WRITE_MAX_S) {
+      soc_write_state = Relearn::FAILED;
+      socfix_failed("the write never finished");
+    }
+    return;
+  }
+
+  const uint16_t soc = bms_soc_centipercent;
+  bool ok = false;
+  switch (socfix_kind) {
+    case SocFix::TOP_LOW:
+      ok = soc >= SOCFIX_GOOD_CP;
+      break;
+    case SocFix::TOP_HIGH:
+      ok = soc < SOCFIX_GOOD_CP;
+      break;
+    case SocFix::BOTTOM_HIGH:
+      ok = soc + SOCFIX_MIN_CHANGE_CP <= socfix_before_cp;
+      break;
+    case SocFix::BOTTOM_LOW:
+      ok = soc >= socfix_before_cp + SOCFIX_MIN_CHANGE_CP;
+      break;
+    case SocFix::NONE:
+      break;
+  }
+  if (!ok) {
+    if (socfix_state_s >= SOCFIX_VERIFY_S) {
+      char why[64];
+      snprintf(why, sizeof(why), "accepted, but the BMS still reads %u.%02u%%", soc / 100, soc % 100);
+      socfix_failed(why);
+    }
+    return;
+  }
+  socfix_state = SocFixState::WATCHING;
+  socfix_fails = 0;
+  socfix_cooldown_s = SOCFIX_COOLDOWN_S;
+  socfix_count++;
+  if (socfix_kind == SocFix::TOP_LOW) {
+    socfix_top_done = true;
+    socfix_full_trusted = true;
+  } else if (socfix_kind == SocFix::TOP_HIGH) {
+    socfix_full_trusted = false;
+    socfix_report_hold = true;
+  }
+  snprintf(socfix_result, sizeof(socfix_result), "%s: %u.%02u%% -> %u.%02u%%", socfix_label(socfix_kind),
+           socfix_before_cp / 100, socfix_before_cp % 100, soc / 100, soc % 100);
+  logging.printf("[MG4] SoC correction done, %s\n", socfix_result);
+}
+
+// The top of a charge: decide when the cells are full, and correct the BMS if it reads low.
+void Mg4Battery::socfix_top_tick(bool ready) {
+  const int32_t vmax = datalayer.battery.status.cell_max_voltage_mV;
+  const int32_t dA = datalayer.battery.status.current_dA;
+  const uint16_t soc = bms_soc_centipercent;
+
+  if (vmax < SOCFIX_REARM_MV) {
+    socfix_top_reached = false;
+    socfix_top_full = false;
+    socfix_top_done = false;
+    socfix_top_s = 0;
+    socfix_top_hold_s = 0;
+    socfix_top_settle_s = 0;
+    return;
+  }
+  if (vmax >= SOCFIX_TOP_MV) {
+    socfix_top_reached = true;
+  }
+  if (!socfix_top_reached || socfix_top_done) {
+    return;
+  }
+
+  if (!socfix_top_full) {
+    const bool quiet = dA <= SOCFIX_QUIET_DA && dA >= -SOCFIX_QUIET_DA;
+    socfix_top_s++;
+    socfix_top_hold_s = quiet && vmax >= SOCFIX_TOP_MV - SOCFIX_TOP_HYST_MV ? socfix_top_hold_s + 1 : 0;
+    socfix_top_settle_s = quiet ? socfix_top_settle_s + 1 : 0;
+    if (socfix_top_hold_s < SOCFIX_TOP_HOLD_S && socfix_top_settle_s < SOCFIX_TOP_SETTLE_S) {
+      if (socfix_top_s >= SOCFIX_TOP_MAX_S) {
+        socfix_top_done = true;
+        snprintf(socfix_result, sizeof(socfix_result), "gave up at the top: the current never settled");
+        logging.printf("[MG4] SoC correction %s\n", socfix_result);
+      }
+      return;
+    }
+    socfix_top_full = true;
+    socfix_report_hold = false;
+    logging.printf("[MG4] Cells full (max %ld mV), BMS SoC %u.%02u%%\n", (long)vmax, soc / 100, soc % 100);
+  }
+
+  if (soc >= SOCFIX_GOOD_CP) {
+    socfix_full_trusted = true;
+    socfix_top_done = true;
+    return;
+  }
+  if (datalayer.battery.status.temperature_min_dC <= SOCFIX_MIN_TEMP_DC ||
+      datalayer.battery.status.temperature_max_dC >= SOCFIX_MAX_TEMP_DC) {
+    socfix_top_done = true;
+    snprintf(socfix_result, sizeof(socfix_result), "%s: skipped, outside 5-45 C", socfix_label(SocFix::TOP_LOW));
+    logging.printf("[MG4] SoC correction %s\n", socfix_result);
+    return;
+  }
+  if (ready && vmax < RELEARN_MAX_CELL_MV) {
+    socfix_write(SocFix::TOP_LOW);
+  }
+}
+
+// Once a second.
+void Mg4Battery::socfix_tick() {
+  if (datalayer.battery.info.chemistry != battery_chemistry_enum::LFP) {
+    return;
+  }
+  if (socfix_cooldown_s > 0) {
+    socfix_cooldown_s--;
+  }
+  if (socfix_state != SocFixState::WATCHING) {
+    socfix_write_tick();
+    return;
+  }
+  if (cell_voltage_freshness <= 0 || soc_freshness <= 0 || temp_freshness <= 0 ||
+      contactorState != ContactorState::CLOSED || !pack_contactors.isClosed()) {
+    socfix_high_charge_s = 0;
+    socfix_high_rest_s = 0;
+    socfix_empty_s = 0;
+    socfix_not_empty_s = 0;
+    socfix_top_hold_s = 0;
+    socfix_top_settle_s = 0;
+    return;
+  }
+
+  const int32_t vmax = datalayer.battery.status.cell_max_voltage_mV;
+  const int32_t vmin = datalayer.battery.status.cell_min_voltage_mV;
+  const int32_t dA = datalayer.battery.status.current_dA;
+  const int32_t abs_dA = dA < 0 ? -dA : dA;
+  const uint16_t soc = bms_soc_centipercent;
+  const bool ready = socfix_cooldown_s <= 0;
+
+  if (soc < SOCFIX_GOOD_CP) {
+    socfix_full_trusted = false;
+  }
+  if (soc < SOCFIX_HOLD_MIN_CP) {
+    socfix_report_hold = false;
+  }
+  if (vmin >= SOCFIX_LEFT_EMPTY_MV || soc < SOCFIX_EMPTY_CP) {
+    socfix_empty_tried = false;
+  }
+  if (vmin < SOCFIX_EMPTY_MV || soc > SOCFIX_EMPTY_CP) {
+    socfix_not_empty_tried = false;
+  }
+
+  socfix_top_tick(ready);
+  if (socfix_state != SocFixState::WATCHING) {
+    return;
+  }
+
+  if (datalayer.battery.status.temperature_min_dC <= SOCFIX_MIN_TEMP_DC ||
+      datalayer.battery.status.temperature_max_dC >= SOCFIX_MAX_TEMP_DC) {
+    return;
+  }
+
+  auto held = [](int32_t& seconds, bool condition) {
+    seconds = condition ? seconds + 1 : 0;
+    return seconds;
+  };
+  const bool bms_full = soc >= SOCFIX_FULL_CP;
+  const bool at_rest = abs_dA < SOCFIX_REST_DA;
+  held(socfix_high_charge_s, bms_full && dA >= SOCFIX_CHARGING_DA && vmax < SOCFIX_NOT_FULL_MV);
+  held(socfix_high_rest_s, bms_full && at_rest && vmax < SOCFIX_NOT_FULL_REST_MV);
+  held(socfix_empty_s, vmin < SOCFIX_EMPTY_MV && vmin > RELEARN_MIN_CELL_MV && vmax < RELEARN_MAX_CELL_MV &&
+                           abs_dA <= SOCFIX_EMPTY_DA && soc >= SOCFIX_EMPTY_CP && !socfix_empty_tried);
+  held(socfix_not_empty_s,
+       soc <= SOCFIX_NOT_EMPTY_CP && at_rest && vmin > SOCFIX_NOT_EMPTY_MV && !socfix_not_empty_tried);
+  if (!ready) {
+    return;
+  }
+  if (socfix_high_charge_s >= SOCFIX_LOAD_S || socfix_high_rest_s >= SOCFIX_REST_S) {
+    socfix_write(SocFix::TOP_HIGH);
+  } else if (socfix_empty_s >= SOCFIX_LOAD_S) {
+    socfix_write(SocFix::BOTTOM_HIGH);
+  } else if (socfix_not_empty_s >= SOCFIX_REST_S) {
+    socfix_write(SocFix::BOTTOM_LOW);
+  }
+}
+
+int32_t Mg4Battery::socfix_limit_W(int32_t upstream_W) {
+  const int32_t vmax = datalayer.battery.status.cell_max_voltage_mV;
+  if (vmax >= SOCFIX_CUT_MV) {
+    socfix_cut = true;
+  } else if (vmax < SOCFIX_RESUME_MV) {
+    socfix_cut = false;
+  }
+  if (socfix_cut) {
+    return 0;
+  }
+  if (socfix_top_done) {
+    return -1;  // the cell-max taper stops charge at SOCFIX_TOP_MV
+  }
+  const int32_t hold_W = (SOCFIX_HOLD_DA * (int32_t)datalayer.battery.status.voltage_dV) / 100;
+  if (socfix_top_reached) {
+    return hold_W;
+  }
+  if (vmax < SOCFIX_TAPER_MV || upstream_W <= hold_W) {
+    return -1;
+  }
+  return battery_linear_taper(vmax, SOCFIX_TAPER_MV, SOCFIX_TOP_MV, upstream_W, hold_W);
+}
+
+void Mg4Battery::render_socfix_html(String& html) {
+  char buf[SOCFIX_HTML_BUDGET];
+  const char* state = "watching";
+  if (socfix_state != SocFixState::WATCHING) {
+    state = "writing";
+  } else if (socfix_top_done || socfix_top_full) {
+    state = "top of charge, finished";
+  } else if (socfix_top_reached) {
+    state = "top of charge, holding 1A";
+  } else if (socfix_report_hold) {
+    state = "BMS stepped down, reporting 99% until the cells are full";
+  }
+  snprintf(buf, sizeof(buf), "SoC correction: %s (BMS reads %u.%02u%%, %lu made)%s%s", state,
+           bms_soc_centipercent / 100, bms_soc_centipercent % 100, (unsigned long)socfix_count,
+           socfix_result[0] ? "<br>Last: " : "", socfix_result);
+  html += buf;
+}
+#endif  // MG4_AC_SNAP
+
+uint16_t Mg4Battery::reported_soc() {
+#ifndef MG4_AC_SNAP
+  if (datalayer.battery.info.chemistry == battery_chemistry_enum::LFP && cell_voltage_freshness > 0) {
+    if (socfix_top_full) {
+      return 10000;
+    }
+    if (socfix_report_hold) {
+      return SOCFIX_FULL_CP;
+    }
+    if (bms_soc_centipercent > SOCFIX_FULL_CP && !socfix_full_trusted &&
+        datalayer.battery.status.cell_max_voltage_mV < SOCFIX_FULLISH_MV) {
+      return SOCFIX_FULL_CP;  // the cells don't back up a full BMS (yet)
+    }
+  }
+#endif
+  return snap_should_force_soc() ? 10000 : bms_soc_centipercent;
+}
 
 uint32_t Mg4Battery::calculate_max_discharge_power_W() {
   // Fail-closed: no fresh cell voltages, temperatures or BMS limits means we
@@ -679,9 +990,15 @@ uint32_t Mg4Battery::calculate_max_charge_power_W() {
       cell_power_W = snap_clamp_power_W();
     } else {
       int32_t cell_max_limit_mV = (lfp && snapEnded) ? SNAP_ABSORB_MV : working_cell_max_mV;
-      if (SNAP_VIA_AC_SWITCH && lfp && acsnap == AcSnap::DONE) {
+#ifdef MG4_AC_SNAP
+      if (lfp && acsnap == AcSnap::DONE) {
         cell_max_limit_mV = SNAP_AC_TRIGGER_MV;
       }
+#else
+      if (lfp && !SNAP_IN_DRIVE && socfix_top_done) {
+        cell_max_limit_mV = SOCFIX_TOP_MV;
+      }
+#endif
       cell_power_W = battery_charge_power_by_cell_max(datalayer.battery.status.cell_max_voltage_mV, cell_max_limit_mV,
                                                       CHARGE_TAPER_MV, CHARGE_HYSTERESIS_MV, MAX_CHARGE_POWER_W,
                                                       &voltageAtCellMax);
@@ -691,9 +1008,13 @@ uint32_t Mg4Battery::calculate_max_charge_power_W() {
     }
   }
 
-  // The AC-switch snap's 1A clamp (0 above its hold band).
-  if (SNAP_VIA_AC_SWITCH && lfp) {
+  // The top-of-charge taper and 1A hold (0 above the hold band).
+  if (!SNAP_IN_DRIVE && lfp) {
+#ifdef MG4_AC_SNAP
     const int32_t snap_W = acsnap_limit_W(max_charge_power_W);
+#else
+    const int32_t snap_W = socfix_limit_W(max_charge_power_W);
+#endif
     if (snap_W >= 0 && snap_W < max_charge_power_W) {
       max_charge_power_W = snap_W;
     }
@@ -784,16 +1105,22 @@ void Mg4Battery::
     bms_limit_freshness--;
   }
 
+#ifdef MG4_AC_SNAP
   if (iso_freshness > 0) {
     iso_freshness--;
   }
-  if (SNAP_VIA_AC_SWITCH) {
-    acsnap_tick();
-  } else {
+#endif
+  if (SNAP_IN_DRIVE) {
     snap_tick();
+  } else {
+#ifdef MG4_AC_SNAP
+    acsnap_tick();
+#else
+    socfix_tick();
+#endif
   }
   if (soc_freshness > 0) {
-    update_soc(snap_should_force_soc() ? 10000 : bms_soc_centipercent);
+    update_soc(reported_soc());
   }
   if (cell_voltage_freshness > 0) {
     cell_voltage_freshness--;
@@ -843,6 +1170,7 @@ void Mg4Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
   switch (rx_frame.ID) {
     case 0x12C:
       datalayer.battery.status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+#ifdef MG4_AC_SNAP
       // The BMS starting to talk (first frame, or after a silence) may be a wake: watch the cells.
       if (!acsnap_bms_seen || last_tick_ms - acsnap_last_12c_ms > SLEEP_SILENT_MS) {
         acsnap_wake_watch = true;
@@ -852,6 +1180,7 @@ void Mg4Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       acsnap_bms_seen = true;
       acsnap_last_12c_ms = last_tick_ms;
+#endif
 
       datalayer.battery.status.voltage_dV = (((rx_frame.data.u8[8] << 4) | (rx_frame.data.u8[9] >> 4)) * 5) / 2;
       current_raw = ((rx_frame.data.u8[6] << 8) | rx_frame.data.u8[7]);
@@ -870,9 +1199,11 @@ void Mg4Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
           datalayer.battery.status.cell_min_voltage_mV = cell_min_raw / 8;
           datalayer.battery.status.cell_max_voltage_mV = cell_max_raw / 8;
           cell_voltage_freshness = 10;
+#ifdef MG4_AC_SNAP
           if (acsnap_wake_watch && datalayer.battery.status.cell_max_voltage_mV >= SNAP_AC_WAKE_MV) {
             acsnap_wake_high = true;
           }
+#endif
         }
       }
 
@@ -978,7 +1309,7 @@ void Mg4Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
         // valid from the first frame, so keep decoding that regardless.
         bms_soc_centipercent = soc_times_ten * 10;
         soc_freshness = 10;
-        update_soc(snap_should_force_soc() ? 10000 : bms_soc_centipercent);
+        update_soc(reported_soc());
       }
 
       // Precharge/contactor state, confirmed against a real vehicle
@@ -998,9 +1329,11 @@ void Mg4Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
         }
       }
       pack_contactors.received = true;
+#ifdef MG4_AC_SNAP
       if (acsnap_wake_watch && acsnap_wake_state == 0xFF) {
         acsnap_wake_state = pack_contactors.state;
       }
+#endif
 
       // Reflect the pack's own contactor state on the main BE page.
       datalayer.system.status.contactors_engaged = pack_contactors.contactsEngaged();
@@ -1140,6 +1473,7 @@ void Mg4Battery::record_isolation(uint16_t v) {
   iso_bcast_received = true;
   iso_bcast_valid = !(v & 0x4000);
   iso_bcast_raw = v & 0x3FFF;
+#ifdef MG4_AC_SNAP
   iso_freshness = 5;
   // AC snap: classify every frame. Bit 14 = no result (neutral), else good from
   // SNAP_AC_ISO_BAD_BELOW counts up (0x3FFF = full scale), bad below.
@@ -1156,6 +1490,7 @@ void Mg4Battery::record_isolation(uint16_t v) {
   } else if (new_reading && iso_good_in_cycle < 255) {
     iso_good_in_cycle++;
   }
+#endif
   if (!iso_bcast_valid || !pack_contactors.received) {
     return;
   }
@@ -1349,14 +1684,17 @@ void Mg4Battery::update_313_314() {
   }
 
   bool ac_frames = !DRIVE_MODE_FRAMES;
+  if (DRIVE_MODE_FRAMES) {
+    stat = 0x01;  // the driving car's value; 3/5 (and b5 = 0xF2) mean AC charge
+  }
+#ifdef MG4_AC_SNAP
   if (acsnap_ac_frames()) {
     // The AC-switch snap: the AC charge values with the car's close status sequence.
     const uint32_t t = tick_after - acsnap_switch_tick;
     stat = t < SNAP_AC_STAT3_T ? 0x01 : t < SNAP_AC_STAT5_T ? 0x03 : 0x05;
     ac_frames = true;
-  } else if (DRIVE_MODE_FRAMES) {
-    stat = 0x01;  // the driving car's value; 3/5 (and b5 = 0xF2) mean AC charge
   }
+#endif
   f13[5] = seq_cnt15(slow_abs, 0xF0, SEQ_SLOW_CNT_PHASE);
   f13[9] = ac_frames ? 0xF2 : 0xF0;
   f13[10] = stat;
@@ -2013,7 +2351,11 @@ void Mg4Battery::transmit_can(unsigned long currentMillis) {
       update_047_08a();
       transmit_can_frame(&MG4_047_FD);
       transmit_can_frame(&MG4_08A_FD);
-      if (DRIVE_MODE_FRAMES && !acsnap_ac_frames() && (mg4_seq_tick & 1) == 0) {
+      bool send_169 = DRIVE_MODE_FRAMES;
+#ifdef MG4_AC_SNAP
+      send_169 = send_169 && !acsnap_ac_frames();
+#endif
+      if (send_169 && (mg4_seq_tick & 1) == 0) {
         update_169();
         transmit_can_frame(&MG4_169_FD);
       }
@@ -2216,18 +2558,27 @@ String Mg4Battery::get_uds_info_html() {
   // fixed text, up to 9 chars per isolation history sample (8-digit ohms +
   // comma) and the balancing listing.
   String html;
+#ifdef MG4_AC_SNAP
+  const uint32_t soc_budget = ACSNAP_HTML_BUDGET;
+#else
+  const uint32_t soc_budget = SOCFIX_HTML_BUDGET;
+#endif
   html.reserve(1024 + SUMMARY_HTML_BUDGET + SLEEP_HTML_BUDGET + MODE_HTML_BUDGET + iso_history_count * 9 +
-               BAL_HTML_BUDGET + BAL_STATUS_HTML_BUDGET + ACSNAP_HTML_BUDGET + RELEARN_HTML_BUDGET);
+               BAL_HTML_BUDGET + BAL_STATUS_HTML_BUDGET + soc_budget + RELEARN_HTML_BUDGET);
 
   render_summary_html(html);
   render_sleep_html(html);
 
   html += "<h3>Pack details</h3>";
-  if (SNAP_VIA_AC_SWITCH) {
-    render_acsnap_html(html);
-  } else {
+  if (SNAP_IN_DRIVE) {
     html += "Snap attempt active: ";
     html += snapEnded ? "NO" : "YES";
+  } else {
+#ifdef MG4_AC_SNAP
+    render_acsnap_html(html);
+#else
+    render_socfix_html(html);
+#endif
   }
   html += "<br>Isolation resistance: ";
   if (!iso_bcast_received) {
@@ -2445,7 +2796,7 @@ void Mg4Battery::render_bal_cycle_html(String& html) {
       break;
     case ContactorState::BAL_HOLD:
       if (!bal_sleep_checked) {
-        html += "awake, waiting for 0xB0E5 page 7";
+        html += "awake, waiting for 0xB0E5 page 6";
       } else if (!bal_hold_have_sum) {
         html += "sleep accepted, waiting for a full 0x689 sweep";
       } else if (bal_flag_seen && !bal_running) {
@@ -2541,7 +2892,7 @@ static uint32_t be32(const uint8_t* p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-// One page of DID 0xB0E5 (see BAL_STATUS_LEN). Page 7 changes are logged.
+// One page of DID 0xB0E5 (see BAL_STATUS_LEN). Page 6 changes are logged.
 void Mg4Battery::record_bal_status(const uint8_t* data, uint16_t length) {
   if (length < BAL_STATUS_LEN) {
     return;
@@ -2580,7 +2931,7 @@ static void append_hms(String& html, uint32_t s) {
   html += buf;
 }
 
-// Sleep and rest from 0xB0E5 page 7, and whether each is enough to balance.
+// Sleep and rest from 0xB0E5 page 6, and whether each is enough to balance.
 void Mg4Battery::render_sleep_rest_html(String& html) {
   const uint8_t g = BAL_GATE_PAGE - 1;
   if (!bal_page_seen[g]) {
@@ -2633,6 +2984,9 @@ const char* Mg4Battery::relearn_hint(uint16_t max_mV, uint16_t min_mV) const {
   if (min_mV >= RELEARN_OCV_FULL_MV) {
     return "every cell is at or above 3.419 V and reads 100%, so no spread is learnt (let the cells rest)";
   }
+  if (max_mV <= RELEARN_LOWER_KNEE_MV) {
+    return nullptr;  // every cell is on the steep lower part
+  }
   if (min_mV <= RELEARN_PLATEAU_TOP_MV) {
     return "the lowest cell is on the flat part of the OCV curve, so the spread is overstated";
   }
@@ -2683,9 +3037,26 @@ void Mg4Battery::relearn_tick(unsigned long now_ms) {
     relearn_finish(false, "cells must be between 1.5 and 3.65 V (now %u-%u mV)", (unsigned)min_mV, (unsigned)max_mV);
     return;
   }
-  if (!start_sequence(RELEARN_START)) {
+  if (!start_relearn(now_ms, max_mV, min_mV)) {
     relearn_finish(false, "another UDS request is queued, try again");
-    return;
+  }
+}
+
+// Queues a write of one of the SoC DIDs; soc_write_state follows it.
+bool Mg4Battery::start_soc_write(uint16_t did, uint16_t value) {
+  if (soc_write_state == Relearn::RUNNING || !start_sequence(RELEARN_START)) {
+    return false;
+  }
+  soc_write_did = did;
+  soc_write_value = value;
+  soc_write_state = Relearn::RUNNING;
+  soc_write_error[0] = 0;
+  return true;
+}
+
+bool Mg4Battery::start_relearn(unsigned long now_ms, uint16_t max_mV, uint16_t min_mV) {
+  if (!start_soc_write(RELEARN_DID, RELEARN_VALUE)) {
+    return false;
   }
   relearn_state = Relearn::RUNNING;
   relearn_at_ms = now_ms;
@@ -2693,38 +3064,60 @@ void Mg4Battery::relearn_tick(unsigned long now_ms) {
   relearn_min_mV = min_mV;
   relearn_result[0] = 0;
   logging.printf("[MG4] Cell SoC re-learn: sending (cells %u-%u mV)\n", (unsigned)min_mV, (unsigned)max_mV);
+  return true;
+}
+
+void Mg4Battery::soc_write_finish(bool ok, const char* fmt, ...) {
+  char result[sizeof(relearn_result)];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(result, sizeof(result), fmt, args);
+  va_end(args);
+  if (!ok) {
+    snprintf(soc_write_error, sizeof(soc_write_error), "%.*s", (int)sizeof(soc_write_error) - 1, result);
+  }
+  soc_write_state = ok ? Relearn::DONE : Relearn::FAILED;
+  if (soc_write_did == RELEARN_DID) {
+    relearn_finish(ok, "%s", result);
+  } else {
+    logging.printf("[MG4] Set SoC to %u.%u%% %s: %s\n", soc_write_value / 10, soc_write_value % 10,
+                   ok ? "done" : "not done", result);
+  }
 }
 
 void Mg4Battery::on_uds_sequence_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len) {
   static const uint8_t EXTENDED_SESSION[] = {0x03};
-  static const uint8_t WRITE[] = {RELEARN_DID >> 8, RELEARN_DID & 0xFF, 0x01, 0x00};
+  const uint8_t write[] = {(uint8_t)(soc_write_did >> 8), (uint8_t)soc_write_did, (uint8_t)(soc_write_value >> 8),
+                           (uint8_t)soc_write_value};
   const uint8_t nrc = (sid == 0x7F && len >= 3) ? data[2] : 0;
   switch (state) {
     case RELEARN_START:
       if (!send_sequence_message(RELEARN_SESSION, SID::DiagnosticSessionControl, EXTENDED_SESSION,
                                  sizeof(EXTENDED_SESSION), RELEARN_SESSION_TIMEOUT, 2)) {
-        relearn_finish(false, "could not send the session request");
+        soc_write_finish(false, "could not send the session request");
       }
       break;
     case RELEARN_SESSION:
       if (sid != 0x50) {
-        relearn_finish(false, "extended session refused (NRC %02X)", nrc);
-      } else if (!send_sequence_message(RELEARN_WRITE, SID::WriteDataByIdentifier, WRITE, sizeof(WRITE),
+        soc_write_finish(false, "extended session refused (NRC %02X)", nrc);
+      } else if (!send_sequence_message(RELEARN_WRITE, SID::WriteDataByIdentifier, write, sizeof(write),
                                         RELEARN_WRITE_TIMEOUT, 1)) {
-        relearn_finish(false, "could not send the write");
+        soc_write_finish(false, "could not send the write");
       }
       break;
     case RELEARN_WRITE: {
       const char* hint = relearn_hint(relearn_max_mV, relearn_min_mV);
-      if (sid == 0x6E) {
-        relearn_finish(true, "accepted at %u-%u mV%s%s", (unsigned)relearn_min_mV, (unsigned)relearn_max_mV,
-                       hint ? ": " : "", hint ? hint : "");
+      if (sid == 0x6E && soc_write_did != RELEARN_DID) {
+        soc_write_finish(true, "accepted");
+      } else if (sid == 0x6E) {
+        soc_write_finish(true, "accepted at %u-%u mV%s%s", (unsigned)relearn_min_mV, (unsigned)relearn_max_mV,
+                         hint ? ": " : "", hint ? hint : "");
       } else if (nrc == 0x33) {
-        relearn_finish(false, "security access denied (NRC 33), the unlock failed");
+        soc_write_finish(false, "security access denied (NRC 33), the unlock failed");
       } else if (nrc == 0x22) {
-        relearn_finish(false, "conditions not correct (NRC 22)");
+        soc_write_finish(false, "conditions not correct (NRC 22)");
       } else {
-        relearn_finish(false, "write refused (NRC %02X)", nrc);
+        soc_write_finish(false, "write refused (NRC %02X)", nrc);
       }
       break;
     }
@@ -2735,7 +3128,8 @@ void Mg4Battery::on_uds_sequence_step(uint16_t state, uint8_t sid, const uint8_t
 
 void Mg4Battery::on_uds_sequence_timeout(uint16_t state) {
   if (state == RELEARN_SESSION || state == RELEARN_WRITE) {
-    relearn_finish(false, "no response from the BMS to the %s", state == RELEARN_SESSION ? "session request" : "write");
+    soc_write_finish(false, "no response from the BMS to the %s",
+                     state == RELEARN_SESSION ? "session request" : "write");
   }
 }
 
@@ -2791,7 +3185,7 @@ void Mg4Battery::render_bal_status_html(String& html) {
     snprintf(buf, sizeof(buf), "SoC gained charging in the previous session: %lu%%<br>", (unsigned long)bal_page[g][2]);
     html += buf;
   } else {
-    html += "Waiting for page 7<br>";
+    html += "Waiting for page 6<br>";
   }
   // All pages raw, for the fields not decoded yet.
   html += "<div style='font-family: monospace;'>";
