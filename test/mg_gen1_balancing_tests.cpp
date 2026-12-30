@@ -243,6 +243,8 @@ struct FakeBmu {
       send(0x293, {130, (uint8_t)(bal ? 95 : 0), 0, (uint8_t)(active_bit ? 0x27 : 0x26), 0, 0, 0, 0});
       send(0x173, {0, 0, 0, 0, (uint8_t)(cell_max_mV >> 8), (uint8_t)cell_max_mV, (uint8_t)(cell_min_mV >> 8),
                    (uint8_t)cell_min_mV});
+      // Power limits, from a log: 154kW discharge, 54.2kW charge. Without them no power is allowed.
+      send(0x172, {0x60, 0x41, 0x0F, 0x60, 0x41, 0x0F, 0x00, 0x00});
       send(0x2A2, {100, 0, 0, 0, 0, 100, 0, 0});  // 11.2 C
       send(0x3AC, {0, 0, 0x01, 0xF4, 0x05, 0xDC, 0x4E, 0x20});
     }
