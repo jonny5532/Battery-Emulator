@@ -924,7 +924,7 @@ void MgGen1Battery::bal_probe_failed(unsigned long now) {
   } else if (bal_since(now, bal_R_ms) >= BAL_PROBE_RETRY_WINDOW_MS) {
     bal_set_phase(BAL_FAILED, "0x293 shows no cells selected after closing (too late to retry)");
   } else if (rest >= max_rest) {
-    snprintf(why, sizeof(why), "no cells selected after %lu min of rest: already balanced, or something is blocking it",
+    snprintf(why, sizeof(why), "no cells selected after %lu min of rest: already balanced, or blocked",
              (unsigned long)(rest / 60));
     bal_set_phase(BAL_FAILED, why);
   } else {
