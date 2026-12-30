@@ -433,13 +433,28 @@ TEST(MgGen1BalancingTests, Mg5FallsBackToTheClock) {
   }
 }
 
-TEST(MgGen1BalancingTests, Mg5GivesUpAfterOneRetry) {
+TEST(MgGen1BalancingTests, Mg5RestsOnWhenNoCellsAreSelected) {
+  Rig rig;
+  rig.bmu.rest_limit = 45 * 60;  // longer than expected
+  rig.start_balancing();
+  ASSERT_TRUE(rig.run_until([&] { return rig.bmu.closes == 1 && rig.bmu.hv == 1; }, 35));
+  EXPECT_LT(rig.bmu.last_close_length, 1000u);
+  EXPECT_FALSE(rig.run_until([&] { return rig.bmu.closes == 2; }, 25));
+  ASSERT_TRUE(rig.run_until([&] { return rig.phase() == "BALANCING"; }, 10));
+  EXPECT_EQ(rig.bmu.closes, 2);
+  EXPECT_FALSE(rig.offered_early);
+  EXPECT_TRUE(rig.shows("between 30 and 60 min"));
+}
+
+// Four tries: after 30, 60, 90 and 120 minutes.
+TEST(MgGen1BalancingTests, Mg5GivesUpAfterTwoHoursOfRest) {
   Rig rig;
   rig.bmu.soc_max = rig.bmu.soc_min;  // nothing to balance, which the MG5 doesn't reliably tell us
   rig.start_balancing();
-  ASSERT_TRUE(rig.run_until([&] { return !rig.battery.is_balancing_active(); }, 35));
+  EXPECT_FALSE(rig.run_until([&] { return !rig.battery.is_balancing_active(); }, 118));
+  ASSERT_TRUE(rig.run_until([&] { return !rig.battery.is_balancing_active(); }, 6));
   EXPECT_EQ(rig.phase(), "FAILED");
-  EXPECT_EQ(rig.bmu.closes, 2);
+  EXPECT_EQ(rig.bmu.closes, 4);
   EXPECT_FALSE(rig.offered_early);
 }
 
@@ -508,4 +523,15 @@ TEST(MgGen1BalancingTests, RestIsKeptWhileTheInverterForbidsClosing) {
   datalayer.system.status.inverter_allows_contactor_closing = true;
   ASSERT_TRUE(rig.run_until([&] { return rig.phase() == "BALANCING"; }, 3));
   EXPECT_EQ(rig.bmu.closes, 1);
+}
+
+// Five tries: after 2, 3, 4, 5 and 6 hours.
+TEST(MgGen1BalancingTests, ZsGivesUpAfterSixHoursOfRest) {
+  Rig rig(true);
+  rig.bmu.rest_limit = 24 * 3600;
+  rig.start_balancing();
+  EXPECT_FALSE(rig.run_until([&] { return !rig.battery.is_balancing_active(); }, 355));
+  ASSERT_TRUE(rig.run_until([&] { return !rig.battery.is_balancing_active(); }, 10));
+  EXPECT_EQ(rig.phase(), "FAILED");
+  EXPECT_EQ(rig.bmu.closes, 5);
 }

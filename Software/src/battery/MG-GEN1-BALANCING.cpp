@@ -33,8 +33,8 @@
 //     is confirmed: the BMU keeps balancing with current flowing.
 //  7. If it shows 0 cells, open at once (an attached inverter may start up if left powered) and
 //     reset. The stored stamp is only rewritten 120 s into a boot, so a brief close doesn't lose
-//     the rest. LFP/ZS packs then rest for another BAL_PROBE_STEP_S and try again, as the limit
-//     isn't known for every firmware.
+//     the rest. Then rest for longer (BAL_PROBE_STEP_S, or BAL_PROBE_STEP_NMC_S) and try again, as
+//     the limit isn't known for every firmware.
 //
 // All times measured against the ESP's millis() are anchored to the moment a clock reply
 // arrived; the clock DID only has whole seconds, which errs on the safe side for deadlines
@@ -98,18 +98,21 @@ static constexpr uint8_t BAL_CONFIRM_MIN_FRAMES = 5;
 static constexpr uint32_t BAL_CONFIRM_MAX_MS = 1000;
 // Tick period while closing/confirming (100 ms otherwise).
 static constexpr uint32_t BAL_FAST_TICK_MS = 10;
-// LFP/ZS: after a probe with 0 cells, rest this much longer before the next, up to the maximum.
+// After a probe with 0 cells, rest this much longer before the next, up to the maximum. First for LFP and
+// the ZS, then for the other NMC packs. The MG5's cell SOCs are still settling after its 30 min limit
+// (spread 5% at 32 min, 8% at 60 min in the emulator; it needs 3%), so more rest can help there too.
 static constexpr uint32_t BAL_PROBE_STEP_S = 60 * 60;
 static constexpr uint32_t BAL_PROBE_MAX_REST_S = 6 * 3600;
+static constexpr uint32_t BAL_PROBE_STEP_NMC_S = 30 * 60;
+static constexpr uint32_t BAL_PROBE_MAX_REST_NMC_S = 2 * 3600;
 // How long to wait for the contactors to close once the inverter allows it.
 static constexpr uint32_t BAL_CLOSE_TIMEOUT_MS = 60000;
 // Initial opening: need the BMU to report open for this long, give up after the timeout.
 static constexpr uint32_t BAL_OPEN_SETTLE_MS = 1000;
 static constexpr uint32_t BAL_OPEN_TIMEOUT_MS = 30000;
-// Recovery after a failed confirm: open, reset (still within 120 s of the final boot, so the
-// stamp hasn't moved), and try again.
-static constexpr uint8_t BAL_MAX_RECOVERY_ATTEMPTS = 1;
-static constexpr uint32_t BAL_RECOVERY_WINDOW_MS = 90000;
+// After a failed probe, the reset must come within 120 s of the final boot, so that the stamp doesn't
+// move. Later than this after that boot, it's too late to open and reset in time.
+static constexpr uint32_t BAL_PROBE_RETRY_WINDOW_MS = 90000;
 // Read the clock and 0xB064 this long into each new boot.
 static constexpr uint32_t BAL_POSTBOOT_DELAY_MS = 3000;
 // Retry delay and limit for failed UDS steps.
@@ -909,6 +912,8 @@ uint32_t MgGen1Battery::bal_run_limit_s() const {
 // phases that hold the contactors open take effect on the next 0x08A (10 ms).
 void MgGen1Battery::bal_probe_failed(unsigned long now) {
   const uint32_t rest = bal_final_rest_s();
+  const uint32_t step = bal_rest_depends_on_temp() ? BAL_PROBE_STEP_S : BAL_PROBE_STEP_NMC_S;
+  const uint32_t max_rest = bal_rest_depends_on_temp() ? BAL_PROBE_MAX_REST_S : BAL_PROBE_MAX_REST_NMC_S;
   char why[96];
   bal_last_close_ms = bal_since(now, bal_closed_ms);
   bal_record_try(now, 0);
@@ -916,24 +921,19 @@ void MgGen1Battery::bal_probe_failed(unsigned long now) {
   if (bal_fault_level != 0xFF && bal_fault_level > 1) {
     snprintf(why, sizeof(why), "no cells selected, and fault level %u blocks balancing", bal_fault_level);
     bal_set_phase(BAL_FAILED, why);
-  } else if (bal_since(now, bal_R_ms) >= BAL_RECOVERY_WINDOW_MS) {
+  } else if (bal_since(now, bal_R_ms) >= BAL_PROBE_RETRY_WINDOW_MS) {
     bal_set_phase(BAL_FAILED, "0x293 shows no cells selected after closing (too late to retry)");
-  } else if (bal_rest_depends_on_temp()) {
-    if (rest + BAL_PROBE_STEP_S > BAL_PROBE_MAX_REST_S) {
-      snprintf(why, sizeof(why), "no cells selected after %lu min of rest; giving up", (unsigned long)(rest / 60));
-      bal_set_phase(BAL_FAILED, why);
-    } else {
-      bal_rest_floor_s = rest + BAL_PROBE_STEP_S;
-      snprintf(why, sizeof(why), "no cells selected at %lu min; opening, next try at %lu min",
-               (unsigned long)(rest / 60), (unsigned long)(bal_rest_floor_s / 60));
-      bal_probe_check_s = rest;
-      bal_set_phase(BAL_OPENING, why);
-    }
-  } else if (bal_recovery_attempts < BAL_MAX_RECOVERY_ATTEMPTS) {
-    bal_recovery_attempts++;
-    bal_set_phase(BAL_OPENING, "no cells selected; recovery: open, reset and try again");
+  } else if (rest >= max_rest) {
+    snprintf(why, sizeof(why), "no cells selected after %lu min of rest: already balanced, or something is blocking it",
+             (unsigned long)(rest / 60));
+    bal_set_phase(BAL_FAILED, why);
   } else {
-    bal_set_phase(BAL_FAILED, "0x293 shows no cells selected after closing");
+    // Each try comes a little after its target, so without the cap the one at the maximum would be skipped.
+    bal_rest_floor_s = rest + step < max_rest ? rest + step : max_rest;
+    snprintf(why, sizeof(why), "no cells selected at %lu min; opening, next try at %lu min", (unsigned long)(rest / 60),
+             (unsigned long)(bal_rest_floor_s / 60));
+    bal_probe_check_s = rest;
+    bal_set_phase(BAL_OPENING, why);
   }
   // After the phase change, so that logging doesn't delay the opening.
   bal_log("probe %u: closed %lu ms, 0x293 = %02X %02X %02X %02X %02X %02X %02X %02X, fault level %u", bal_probe_count,
@@ -1134,7 +1134,7 @@ void MgGen1Battery::bal_update_required_rest(unsigned long now) {
   if (req != bal_rest_required_s) {
     if (t == INT16_MIN) {
       bal_log("required rest %lu -> %lu min (%s)", (unsigned long)(bal_rest_required_s / 60), (unsigned long)(req / 60),
-              bal_rest_depends_on_temp() ? "LFP/ZS, no valid temperature" : "MG5 NMC");
+              bal_rest_depends_on_temp() ? "LFP/ZS, no valid temperature" : "fixed for this pack");
     } else {
       bal_log("required rest %lu -> %lu min (LFP/ZS, pack T %d.%d C; %d.%d C with margin)",
               (unsigned long)(bal_rest_required_s / 60), (unsigned long)(req / 60), t / 10, abs(t % 10),
@@ -1198,7 +1198,6 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
       bal_consecutive_failures = 0;
       bal_boot_count = 0;
       bal_restart_count = 0;
-      bal_recovery_attempts = 0;
       bal_b064_prereset = 0;
       bal_b064_postboot = 0;
       bal_restdid = BAL_RESTDID_UNKNOWN;
@@ -1286,7 +1285,7 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
         if (bal_since(now, bal_open_ok_since_ms) >= BAL_OPEN_SETTLE_MS) {
           bal_open_ok_since_ms = 0;
           if (bal_T0 != 0) {
-            // Recovery after a failed confirm: T0 is still valid.
+            // After a failed probe: T0 is still valid.
             bal_begin_reset(BAL_KIND_LOOP);
           } else {
             bal_begin_reset(BAL_KIND_HEADSTART);
@@ -1460,7 +1459,7 @@ void MgGen1Battery::bal_rest_needed_html(String& s) {
   String v;
   if (last.cells == 0) {
     snprintf(buf, sizeof(buf), "not found: more than %lu min%s, or something else is blocking it", mins, temp);
-  } else if (too_short != 0 && bal_rest_depends_on_temp()) {
+  } else if (too_short != 0) {
     snprintf(buf, sizeof(buf), "<b style='color:#69f0ae'>between %lu and %lu min</b>%s",
              (unsigned long)(too_short / 60), mins, temp);
   } else {
@@ -1526,7 +1525,7 @@ String MgGen1Battery::bal_get_html() {
     String v;
     bal_cu(v, bal_since(now, bal_started_ms));
     v += " ago; boots (resets) done: " + String(bal_boot_count) + ", T0 restarts: " + String(bal_restart_count) +
-         ", recovery attempts: " + String(bal_recovery_attempts) + ", rest rollbacks: " + String(bal_rest_lost_count);
+         ", rest rollbacks: " + String(bal_rest_lost_count);
     if (active && bal_phase != BAL_BALANCING) {
       snprintf(buf, sizeof(buf), "; gives up after %lu h", (unsigned long)(bal_run_limit_s() / 3600));
       v += buf;

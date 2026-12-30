@@ -52,7 +52,7 @@ class MgGen1Battery : public UdsCanBattery {
     BAL_HEADSTART_WAIT,   // First boot running, reset again at R0 + 100 s
     BAL_LOOP_RESET,       // Doing a loop reset
     BAL_LOOP_WAIT,        // Loop boot running, reset again before R + 110 s
-    BAL_FINAL_RESET,      // Doing the final reset (clock >= T0 + 1800 s)
+    BAL_FINAL_RESET,      // Doing the final reset (clock >= T0 + the required rest)
     BAL_FINAL_HOLD,       // Final boot: contactors held open while the BMU evaluates the cells
     BAL_CLOSING,          // Hold released, waiting for the contactors to close
     BAL_CONFIRMING,       // Closed, waiting for 0x293 to show cells selected
@@ -138,7 +138,6 @@ class MgGen1Battery : public UdsCanBattery {
   uint8_t bal_consecutive_failures = 0;
   uint16_t bal_boot_count = 0;     // Resets done in this run
   uint16_t bal_restart_count = 0;  // Times T0 had to be moved (late reset, clock jump)
-  uint8_t bal_recovery_attempts = 0;
 
   // Brief closes ("probes") that ask the BMU whether it has rested enough.
   uint8_t bal_probe_count = 0;        // Probes that showed 0 cells
