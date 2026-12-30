@@ -452,6 +452,10 @@ void MgGen1Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
           // Balancing experiment is holding the contactors open (and must not
           // trigger any extra resets of its own).
           announce_contactor_state(false);
+        } else if (bal_phase == BAL_CLOSING || bal_phase == BAL_CONFIRMING) {
+          // Only closing briefly to see whether the BMU balances: don't invite the inverter to start
+          // until it's confirmed, as we may be about to open again.
+          announce_contactor_state(false);
         } else if (bal_phase_active() && batteryType == BATTERY_TYPE_MG_HS_PHEV && (hvState == 0xf || stuckState)) {
           // Don't let the HS stuck/fault auto-reset interfere with the balancing
           // experiment's own reset timing.

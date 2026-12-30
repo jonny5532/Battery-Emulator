@@ -4,7 +4,8 @@
 // experiments/mg5/emu/docs/balancing_strategy.md. Summary:
 //
 //  - The BMU balances only if, at boot, the rest time (RTC minus a stored stamp) is over
-//    1800 s (NMC) or a temperature-dependent 60 min to 6 h (LFP, see BAL_LFP_TEMP_MARGIN_DC),
+//    1800 s (MG5 NMC) or a temperature-dependent 60 min to 6 h (LFP and ZS, see
+//    BAL_REST_TEMP_MARGIN_DC),
 //    the contactors stay open until it has evaluated the cells (~9.04 s after boot),
 //    and they are then closed. Current doesn't matter after that (see "Current doesn't
 //    matter" in balancing.md: the earlier 'current stops it' was an emulator artefact).
@@ -20,13 +21,20 @@
 //     a boot, so any boot after R0 that runs long enough moves it.)
 //  3. Loop: each boot, reset again before R + 110 s (we use R + 100 s).
 //  4. Once the clock read just before a reset is >= T0 + the required rest, that reset is the final
-//     one. For LFP the requirement is re-chosen from the pack temperature before every reset, so a
-//     pack that cools past a threshold during the loop simply loops for longer.
+//     one. For LFP/ZS the requirement is re-chosen from the pack temperature before every reset, so
+//     a pack that cools past a threshold during the loop simply loops for longer.
+//     If the BMU has a working rest counter (DID 0xB0E4, ZS firmware), T0 is taken from that
+//     instead of R0, and it is read again after the final reset: if the rest didn't survive, the
+//     loop carries on rather than closing for nothing.
 //  5. Final boot: keep the contactors open >= 9.1 s after the reset reply (we wait 12 s after
 //     the reply and 10 s after the BMU frames reappear), then let the normal logic close them.
-//  6. Confirm 0x293 byte 1 (cells selected) != 0 within a few seconds of HV state 3. Power is held at 0
-//     until then (the recovery path may open the contactors again), and released once
-//     balancing is confirmed: the BMU keeps balancing with current flowing.
+//  6. Confirm 0x293 byte 1 (cells selected) != 0 within ~0.5 s of HV state 3. Power is held at 0 and
+//     battery_allows_contactor_closing stays false until then, and both are released once balancing
+//     is confirmed: the BMU keeps balancing with current flowing.
+//  7. If it shows 0 cells, open at once (an attached inverter may start up if left powered) and
+//     reset. The stored stamp is only rewritten 120 s into a boot, so a brief close doesn't lose
+//     the rest. LFP/ZS packs then rest for another BAL_PROBE_STEP_S and try again, as the limit
+//     isn't known for every firmware.
 //
 // All times measured against the ESP's millis() are anchored to the moment a clock reply
 // arrived; the clock DID only has whole seconds, which errs on the safe side for deadlines
@@ -63,14 +71,15 @@ static constexpr uint32_t BAL_STAMP_WRITE_S = 120;
 static constexpr uint32_t BAL_HEADSTART_STAMP_WRITE_S = BAL_STAMP_WRITE_S;
 // Rest needed by the MG5 (NMC) firmware: strictly more than 1800 s. All margin is already in T0.
 static constexpr uint32_t BAL_REST_REQUIRED_NMC_S = 1800;
-// LFP (MG ZS / MG5 LFP) firmware: rest in minutes, must be strictly more than a limit chosen from
+// LFP and MG ZS firmware: rest in minutes, must be strictly more than a limit chosen from
 // the pack temperature T at wake (average of two cell-NTC temperatures, about (min + max) / 2):
 // T >= 20 C: 60 min, 0-20 C: 120 min, -10-0 C: 180 min, below -10 C: 360 min, no valid T: 850 min.
-// See experiments/mg5/emu/docs_zs/README.md "Rest time needed vs temperature".
+// See experiments/mg5/emu/docs_zs/README.md "Rest time needed vs temperature". Measured on the ZS LFP
+// firmware; for the ZS 44 kWh NMC pack it is an assumption (30 min reportedly didn't work at 11 C).
 // The limit is picked from T minus this margin: 0x2A2 has ~0.5 C steps, and the BMU's own average
 // can sit a little below what 0x2A2 reports. Near a breakpoint this costs one band (e.g. 120 min
 // instead of 60 at 20-22 C) rather than a whole wasted loop.
-static constexpr int16_t BAL_LFP_TEMP_MARGIN_DC = 20;
+static constexpr int16_t BAL_REST_TEMP_MARGIN_DC = 20;
 // 0x2A2 must have carried valid temperatures this recently, or T counts as unknown.
 static constexpr uint32_t BAL_TEMP_STALE_MS = 10000;
 // Extra seconds added when scheduling the reset that should land on the target clock.
@@ -81,8 +90,17 @@ static constexpr uint32_t BAL_FINAL_HOLD_AFTER_REPLY_MS = 12000;
 static constexpr uint32_t BAL_FINAL_HOLD_AFTER_FRAMES_MS = 10000;
 // How long 0x293 byte 1 must stay 0 before the session counts as ended.
 static constexpr uint32_t BAL_END_SETTLE_MS = 2000;
-// After HV state 3, how long to wait for 0x293 to show cells selected.
-static constexpr uint32_t BAL_CONFIRM_TIMEOUT_MS = 5000;
+// After HV state 3, how long to wait for 0x293 to show cells selected. Kept short because an attached
+// inverter may start up. The emulator shows the count 60-140 ms after HV state 3 (MG5 and ZS); 0x293
+// comes every 50 ms. Needs a few frames too, up to the hard limit if they aren't arriving.
+static constexpr uint32_t BAL_CONFIRM_MS = 500;
+static constexpr uint8_t BAL_CONFIRM_MIN_FRAMES = 5;
+static constexpr uint32_t BAL_CONFIRM_MAX_MS = 1000;
+// Tick period while closing/confirming (100 ms otherwise).
+static constexpr uint32_t BAL_FAST_TICK_MS = 10;
+// LFP/ZS: after a probe with 0 cells, rest this much longer before the next, up to the maximum.
+static constexpr uint32_t BAL_PROBE_STEP_S = 60 * 60;
+static constexpr uint32_t BAL_PROBE_MAX_REST_S = 6 * 3600;
 // How long to wait for the contactors to close once the inverter allows it.
 static constexpr uint32_t BAL_CLOSE_TIMEOUT_MS = 60000;
 // Initial opening: need the BMU to report open for this long, give up after the timeout.
@@ -111,8 +129,26 @@ static constexpr uint16_t BAL_UDS_TIMEOUT_RESET = 50;
 // Suppress CAN error events around each reset.
 static constexpr uint32_t BAL_IGNORE_CAN_ERRORS_MS = 10000;
 
+// Rest counter (DID 0xB0E4): it counts seconds if two reads at least this far apart agree with
+// millis() to within the tolerance.
+static constexpr uint32_t BAL_RESTDID_MIN_SPAN_MS = 10000;
+static constexpr int32_t BAL_RESTDID_TOLERANCE_S = 3;
+// Longest rest the firmware accepts; anything above this isn't a rest time.
+static constexpr uint32_t BAL_RESTDID_MAX_S = 365UL * 86400UL;
+// Give up once the rest has rolled back this many times in a run...
+static constexpr uint8_t BAL_MAX_REST_LOST = 3;
+// ...or this many times straight after a failed probe: then even a brief close costs the rest, and
+// trying again would only keep closing the contactors for nothing.
+static constexpr uint8_t BAL_MAX_PROBE_LOST = 2;
+// Allowance when comparing the rest from before a failed probe with the one after the reset.
+static constexpr uint32_t BAL_PROBE_LOST_TOLERANCE_S = 30;
+// Longest run from Start to balancing. Extended if the rest needed is longer (no valid temperature).
+static constexpr uint32_t BAL_RUN_MAX_S = 12 * 3600;
+static constexpr uint32_t BAL_RUN_MARGIN_S = 2 * 3600;
+
 static constexpr uint16_t DID_RTC = 0xB06D;           // year-2000, month, day, h, m, s
 static constexpr uint16_t DID_RUNNING_TIME = 0xB064;  // u32 seconds, float32-quantised
+static constexpr uint16_t DID_REST_TIME = 0xB0E4;     // bytes 0-3: rest at boot + uptime, s (ZS firmware)
 
 // Milliseconds from t to now, or 0 if t is later than now. Needed because the two clocks differ:
 // balancing_tick() gets Battery-Emulator's currentMillis, read at the top of the main loop, but
@@ -197,6 +233,8 @@ static const char* bal_phase_name(uint8_t p) {
     case 14:
       return "COMPLETED";
     case 15:
+      return "LEVEL";
+    case 16:
       return "ABORTED";
   }
   return "?";
@@ -218,16 +256,16 @@ static const char* bal_phase_help(uint8_t p) {
     case 5:
       return "Loop boot running. Must be reset before R + 120 s so the stamp doesn't move; scheduled at R + 100 s.";
     case 6:
-      return "Final reset: the clock read is at least T0 + the required rest (1800 s NMC; 60 min or more LFP, by "
-             "temperature), so the next boot sees enough rest.";
+      return "Final reset: the clock read is at least T0 + the required rest (30 min MG5 NMC; 60 min or more "
+             "LFP/ZS, by temperature), so the next boot sees enough rest.";
     case 7:
       return "Final boot: contactors held open while the BMU evaluates the cells (done ~9.04 s after boot).";
     case 8:
       return "Hold released: waiting for the normal contactor logic to close (needs inverter permission, battery "
              "identified, fresh voltages).";
     case 9:
-      return "Contactors closed: waiting for 0x293 byte 1 (cells selected) to go non-zero, expected about 1 s "
-             "after the close.";
+      return "Contactors closed: waiting up to 0.5 s for 0x293 byte 1 (cells selected) to go non-zero. If it doesn't, "
+             "they open again at once.";
     case 10:
       return "BMU is balancing (0x293 byte 1 = cells still selected). Power released: the pack can be used while it "
              "balances. The session lasts 8 h; cells at least 0.25% SOC over the target all run to the end, so the "
@@ -243,6 +281,9 @@ static const char* bal_phase_help(uint8_t p) {
       return "The BMU finished the session normally (0x293 byte 2 bit 2 set as the cell count dropped to 0). Another "
              "session needs a new rest and evaluation.";
     case 15:
+      return "Not needed: after the full rest, the BMU's highest and lowest cell SOC are within 2%, and it only "
+             "balances from 3%. The contactors weren't closed for this. Normal operation resumed.";
+    case 16:
       return "Balancing stopped before the session ended: 0x293 byte 1 dropped to 0 without the completed bit. "
              "Usually a newly active fault (read 19 02 09) or the contactors opening; it won't resume this power "
              "cycle.";
@@ -300,7 +341,7 @@ bool MgGen1Battery::is_balancing_active() {
 
 bool MgGen1Battery::bal_phase_active() const {
   return bal_phase != BAL_IDLE && bal_phase != BAL_STOPPED && bal_phase != BAL_FAILED && bal_phase != BAL_ERROR &&
-         bal_phase != BAL_COMPLETED && bal_phase != BAL_ABORTED;
+         bal_phase != BAL_COMPLETED && bal_phase != BAL_ABORTED && bal_phase != BAL_LEVEL;
 }
 
 bool MgGen1Battery::bal_holds_contactors_open() const {
@@ -445,7 +486,9 @@ void MgGen1Battery::bal_handle_0x297(const CAN_frame& rx) {
 void MgGen1Battery::bal_handle_0x293(const CAN_frame& rx) {
   memcpy(bal_293_raw, rx.data.u8, 8);
   const uint8_t cells = rx.data.u8[1];
-  const bool flag = cells != 0 || (rx.data.u8[3] & 0x01) != 0;
+  // Not byte 3 bit 0: a ZS 44 kWh NMC pack sets it whenever the contactors are closed, which made an
+  // attempt with 0 cells selected look like a success.
+  const bool flag = cells != 0;
   const bool completed = (rx.data.u8[2] & 0x04) != 0;
   const bool active = bal_phase_active();
 
@@ -465,6 +508,9 @@ void MgGen1Battery::bal_handle_0x293(const CAN_frame& rx) {
     }
   }
   bal_cells_selected = cells;
+  if (bal_phase == BAL_CONFIRMING && bal_293_since_close < 0xFF) {
+    bal_293_since_close++;
+  }
 
   if (!bal_293_seen || flag != bal_balancing_flag) {
     if (bal_293_seen) {
@@ -501,11 +547,19 @@ void MgGen1Battery::bal_on_step(uint16_t state, uint8_t sid, const uint8_t* data
     char why[40];
     snprintf(why, sizeof(why), "negative response, NRC %02X", len >= 3 ? data[2] : 0);
     if (state == MG_STATE_BAL_PRE_B064) {
-      // Not essential: carry on to the clock read.
+      // Not essential: carry on.
       bal_log("0xB064 read refused (%s), continuing", why);
-      if (!send_sequence_message(MG_STATE_BAL_PRE_CLOCK, SID::ReadDataByIdentifier, (const uint8_t*)"\xB0\x6D", 2,
-                                 BAL_UDS_TIMEOUT, 2)) {
-        bal_step_failed(state, "couldn't send the clock read");
+      bal_send_after_b064(state);
+      return;
+    }
+    if (state == MG_STATE_BAL_PRE_REST || state == MG_STATE_BAL_POST_REST) {
+      bal_log("0xB0E4 rest counter not available (%s): using the clock", why);
+      bal_restdid = BAL_RESTDID_UNUSABLE;
+      bal_did_absent = true;
+      if (state == MG_STATE_BAL_PRE_REST) {
+        bal_send_pre_clock(state);
+      } else {
+        bal_send_post_b064(state);
       }
       return;
     }
@@ -515,6 +569,8 @@ void MgGen1Battery::bal_on_step(uint16_t state, uint8_t sid, const uint8_t* data
 
   switch (state) {
     case MG_STATE_BAL_START:
+      bal_restdid_fresh = false;
+      bal_restdid_prereset_s = 0;
       bal_log("reset sequence (%s): sending 10 03", bal_reset_kind == BAL_KIND_HEADSTART
                                                         ? "first reset"
                                                         : (bal_reset_kind == BAL_KIND_FINAL ? "final" : "loop"));
@@ -538,10 +594,16 @@ void MgGen1Battery::bal_on_step(uint16_t state, uint8_t sid, const uint8_t* data
       } else {
         bal_log("0xB064 reply malformed (len %u)", len);
       }
-      if (!send_sequence_message(MG_STATE_BAL_PRE_CLOCK, SID::ReadDataByIdentifier, (const uint8_t*)"\xB0\x6D", 2,
-                                 BAL_UDS_TIMEOUT, 2)) {
-        bal_step_failed(state, "couldn't send the clock read");
+      bal_send_after_b064(state);
+      break;
+
+    case MG_STATE_BAL_PRE_REST:
+      bal_handle_rest_counter(state, data, len, now);
+      if (!bal_phase_active()) {
+        bal_seq_running = false;
+        return;
       }
+      bal_send_pre_clock(state);
       break;
 
     case MG_STATE_BAL_PRE_CLOCK: {
@@ -577,6 +639,7 @@ void MgGen1Battery::bal_on_step(uint16_t state, uint8_t sid, const uint8_t* data
       break;
 
     case MG_STATE_BAL_POST_START:
+      bal_restdid_fresh = false;
       if (!send_sequence_message(MG_STATE_BAL_POST_CLOCK, SID::ReadDataByIdentifier, (const uint8_t*)"\xB0\x6D", 2,
                                  BAL_UDS_TIMEOUT, 3)) {
         bal_step_failed(state, "couldn't send the post-boot clock read");
@@ -604,12 +667,25 @@ void MgGen1Battery::bal_on_step(uint16_t state, uint8_t sid, const uint8_t* data
       } else {
         bal_log("post-boot clock reply malformed (len %u)", len);
       }
-      if (!send_sequence_message(MG_STATE_BAL_POST_B064, SID::ReadDataByIdentifier, (const uint8_t*)"\xB0\x64", 2,
-                                 BAL_UDS_TIMEOUT, 3)) {
-        bal_step_failed(state, "couldn't send the post-boot 0xB064 read");
+      if (bal_did_absent) {
+        bal_send_post_b064(state);
+      } else if (!send_sequence_message(MG_STATE_BAL_POST_REST, SID::ReadDataByIdentifier, (const uint8_t*)"\xB0\xE4",
+                                        2, BAL_UDS_TIMEOUT, 2)) {
+        bal_step_failed(state, "couldn't send the post-boot 0xB0E4 read");
       }
       break;
     }
+
+    case MG_STATE_BAL_POST_REST:
+      bal_handle_rest_counter(state, data, len, now);
+      bal_check_rest_after_boot();
+      bal_check_level();
+      if (!bal_phase_active()) {
+        bal_seq_running = false;
+        return;
+      }
+      bal_send_post_b064(state);
+      break;
 
     case MG_STATE_BAL_POST_B064:
       bal_seq_running = false;
@@ -631,6 +707,240 @@ void MgGen1Battery::bal_on_step(uint16_t state, uint8_t sid, const uint8_t* data
   }
 }
 
+// The next step after the 0xB064 read: 0xB0E4 unless the BMU doesn't have it, then the clock.
+bool MgGen1Battery::bal_send_after_b064(uint16_t failed_state) {
+  if (bal_did_absent) {
+    return bal_send_pre_clock(failed_state);
+  }
+  if (!send_sequence_message(MG_STATE_BAL_PRE_REST, SID::ReadDataByIdentifier, (const uint8_t*)"\xB0\xE4", 2,
+                             BAL_UDS_TIMEOUT, 2)) {
+    bal_step_failed(failed_state, "couldn't send the 0xB0E4 read");
+    return false;
+  }
+  return true;
+}
+
+bool MgGen1Battery::bal_send_pre_clock(uint16_t failed_state) {
+  if (!send_sequence_message(MG_STATE_BAL_PRE_CLOCK, SID::ReadDataByIdentifier, (const uint8_t*)"\xB0\x6D", 2,
+                             BAL_UDS_TIMEOUT, 2)) {
+    bal_step_failed(failed_state, "couldn't send the clock read");
+    return false;
+  }
+  return true;
+}
+
+bool MgGen1Battery::bal_send_post_b064(uint16_t failed_state) {
+  if (!send_sequence_message(MG_STATE_BAL_POST_B064, SID::ReadDataByIdentifier, (const uint8_t*)"\xB0\x64", 2,
+                             BAL_UDS_TIMEOUT, 3)) {
+    bal_step_failed(failed_state, "couldn't send the post-boot 0xB064 read");
+    return false;
+  }
+  return true;
+}
+
+// ---- The BMU's rest counter (0xB0E4) ----
+
+// Stores a reading, and decides from the first two in one boot whether the DID really counts seconds.
+void MgGen1Battery::bal_handle_rest_counter(uint16_t state, const uint8_t* data, uint16_t len, unsigned long now) {
+  if (len < 7 || data[1] != 0xB0 || data[2] != 0xE4) {
+    bal_log("0xB0E4 reply malformed (len %u): using the clock", len);
+    bal_restdid = BAL_RESTDID_UNUSABLE;
+    bal_did_absent = true;
+    return;
+  }
+  if (len >= 9 && data[7] <= 100 && data[8] <= data[7]) {
+    bal_soc_max = data[7];
+    bal_soc_min = data[8];
+  } else {
+    bal_soc_max = bal_soc_min = 0xFF;
+  }
+  if (bal_restdid == BAL_RESTDID_UNUSABLE) {
+    return;  // Only the SOCs are of use
+  }
+  if (state == MG_STATE_BAL_PRE_REST && bal_closed_this_boot) {
+    // The live value reads 0 once current has flowed, even though the stored rest is intact. The
+    // read after the reset tells the truth.
+    return;
+  }
+  const uint32_t v = ((uint32_t)data[3] << 24) | ((uint32_t)data[4] << 16) | ((uint32_t)data[5] << 8) | data[6];
+  bal_restdid_s = v;
+  bal_restdid_ms = now;
+  bal_restdid_fresh = true;
+  if (state == MG_STATE_BAL_POST_REST) {
+    bal_restdid_boot_s = v;
+    bal_restdid_boot_ms = now;
+    return;
+  }
+  bal_restdid_prereset_s = v;
+  if (bal_restdid_boot_ms == 0 || bal_since(now, bal_restdid_boot_ms) < BAL_RESTDID_MIN_SPAN_MS) {
+    return;  // Nothing to compare with; keep what we know
+  }
+  const int32_t counted = (int32_t)(v - bal_restdid_boot_s);
+  const int32_t elapsed = (int32_t)((bal_since(now, bal_restdid_boot_ms) + 500) / 1000);
+  const bool ok = v <= BAL_RESTDID_MAX_S && abs(counted - elapsed) <= BAL_RESTDID_TOLERANCE_S;
+  if (!ok && bal_restdid == BAL_RESTDID_COUNTS && counted < elapsed) {
+    // It has already shown that it counts, so this is the rest rolling back, not a different DID.
+    // bal_after_clock_read() moves T0 to match.
+    bal_rest_lost(bal_restdid_boot_s + elapsed, v, "during the boot");
+    return;
+  }
+  if (ok && bal_restdid != BAL_RESTDID_COUNTS) {
+    bal_log("0xB0E4 counts seconds (+%ld in %ld s): using it as the rest time", (long)counted, (long)elapsed);
+  } else if (!ok) {
+    bal_log("0xB0E4 isn't a rest counter (%lu, %+ld in %ld s): using the clock", (unsigned long)v, (long)counted,
+            (long)elapsed);
+  }
+  bal_restdid = ok ? BAL_RESTDID_COUNTS : BAL_RESTDID_UNUSABLE;
+}
+
+// Sets T0 from the rest counter and a clock read straight after it, so that everything based on T0
+// (target, schedule, page) follows the BMU's own figure.
+void MgGen1Battery::bal_anchor_T0(uint32_t clock, const char* when) {
+  const uint32_t t0 = clock - bal_restdid_s + BAL_HEADSTART_T0_OFFSET_S;
+  const long moved = (long)t0 - (long)bal_T0;
+  if (bal_T0 == 0 || labs(moved) > 10) {
+    bal_log("BMU rest counter %lu s (%s): T0 moved by %ld s", (unsigned long)bal_restdid_s, when,
+            bal_T0 == 0 ? 0L : moved);
+  }
+  bal_T0 = t0;
+}
+
+// The rest rolled back. Carries on from the BMU's lower figure, unless it has happened too often.
+// Returns false if that ended the run.
+bool MgGen1Battery::bal_rest_lost(uint32_t from_s, uint32_t to_s, const char* when) {
+  bal_rest_lost_count++;
+  bal_log("rest rolled back %s: %lu -> %lu s (rollback %u; stops at %u)", when, (unsigned long)from_s,
+          (unsigned long)to_s, bal_rest_lost_count, BAL_MAX_REST_LOST);
+  if (bal_probe_lost_count >= BAL_MAX_PROBE_LOST) {
+    bal_set_phase(BAL_ERROR, "the rest is lost after every brief close; not trying again");
+    return false;
+  }
+  if (bal_rest_lost_count >= BAL_MAX_REST_LOST) {
+    bal_set_phase(BAL_ERROR, "the BMU's rest time keeps restarting (no valid stored time?)");
+    return false;
+  }
+  return true;
+}
+
+// After a reset, with the counter read early in the new boot: did the rest survive?
+void MgGen1Battery::bal_check_rest_after_boot() {
+  if (bal_restdid != BAL_RESTDID_COUNTS || !bal_restdid_fresh || bal_postboot_clock == 0) {
+    return;
+  }
+  // The clock was read just before the counter, so T0 can come out a second early; the 5 s covers it.
+  bal_anchor_T0(bal_postboot_clock, "after the reset");
+
+  // The first reset may follow a long boot whose uptime was included, so only judge the later ones.
+  if (bal_probe_check_s != 0) {
+    // First read since a failed probe. There was no usable read before the reset (see
+    // bal_handle_rest_counter()), so compare with the rest the probe started from.
+    const uint32_t before = bal_probe_check_s;
+    bal_probe_check_s = 0;
+    if (bal_restdid_s + BAL_PROBE_LOST_TOLERANCE_S < before) {
+      bal_probe_lost_count++;
+      if (!bal_rest_lost(before, bal_restdid_s, "after the brief close")) {
+        return;
+      }
+    } else {
+      bal_log("the rest survived the brief close (%lu -> %lu s)", (unsigned long)before, (unsigned long)bal_restdid_s);
+    }
+  } else if (bal_boot_kind != BAL_KIND_HEADSTART && bal_restdid_prereset_s != 0 &&
+             bal_restdid_s + 10 < bal_restdid_prereset_s) {
+    if (!bal_rest_lost(bal_restdid_prereset_s, bal_restdid_s, "at the reset")) {
+      return;
+    }
+  }
+
+  if (bal_phase == BAL_FINAL_HOLD && bal_postboot_clock < bal_T0 + bal_rest_required_s) {
+    bal_boot_kind = BAL_KIND_LOOP;
+    bal_schedule_next_loop_reset();
+    bal_set_phase(BAL_LOOP_WAIT, "the BMU says the rest is still too short; looping on instead of closing");
+  } else if (bal_phase == BAL_LOOP_WAIT) {
+    bal_schedule_next_loop_reset();
+  }
+}
+
+// Final boot, contactors still open: if the BMU's own cell SOCs are within 2% (whole %, truncated, so
+// under its 3% threshold) there's nothing to balance and no need to close. Only with a proven rest
+// counter: the SOCs are a running estimate until the pack has rested, and on the MG5 they settle
+// more slowly than its 30 min limit. For NMC the cell voltages must agree.
+void MgGen1Battery::bal_check_level() {
+  if (bal_phase != BAL_FINAL_HOLD || bal_restdid != BAL_RESTDID_COUNTS || !bal_restdid_fresh || bal_soc_max == 0xFF ||
+      bal_soc_max - bal_soc_min > 2) {
+    return;
+  }
+  const int spread =
+      (int)datalayer_battery->status.cell_max_voltage_mV - (int)datalayer_battery->status.cell_min_voltage_mV;
+  if (datalayer_battery->info.chemistry != LFP && spread >= 30) {
+    bal_log("BMU cell SOCs %u/%u%% look level but the cells are %d mV apart: trying anyway", bal_soc_max, bal_soc_min,
+            spread);
+    return;
+  }
+  char why[80];
+  snprintf(why, sizeof(why), "already balanced: BMU cell SOCs %u%% / %u%%, %d mV apart", bal_soc_max, bal_soc_min,
+           spread);
+  bal_set_phase(BAL_LEVEL, why);
+}
+
+void MgGen1Battery::bal_record_try(unsigned long now, uint8_t cells) {
+  if (bal_try_count >= BAL_MAX_TRIES) {
+    memmove(&bal_tries[0], &bal_tries[1], sizeof(BalTry) * (BAL_MAX_TRIES - 1));
+    bal_try_count = BAL_MAX_TRIES - 1;
+  }
+  BalTry& t = bal_tries[bal_try_count++];
+  t.rest_s = bal_final_rest_s();
+  t.closed_ms = bal_since(now, bal_closed_ms);
+  t.run_s = bal_since(now, bal_started_ms) / 1000;
+  t.cells = cells;
+  t.temp_dC = INT16_MIN;
+  if (bal_temps_valid_ms != 0 && bal_since(now, bal_temps_valid_ms) <= BAL_TEMP_STALE_MS) {
+    t.temp_dC = (int16_t)(((int32_t)datalayer_battery->status.temperature_min_dC +
+                           datalayer_battery->status.temperature_max_dC) /
+                          2);
+  }
+}
+
+uint32_t MgGen1Battery::bal_run_limit_s() const {
+  const uint32_t needed = bal_rest_required_s + BAL_RUN_MARGIN_S;
+  return needed > BAL_RUN_MAX_S ? needed : BAL_RUN_MAX_S;
+}
+
+// The contactors closed but the BMU selected no cells. Leaves CONFIRMING one way or another; the
+// phases that hold the contactors open take effect on the next 0x08A (10 ms).
+void MgGen1Battery::bal_probe_failed(unsigned long now) {
+  const uint32_t rest = bal_final_rest_s();
+  char why[96];
+  bal_last_close_ms = bal_since(now, bal_closed_ms);
+  bal_record_try(now, 0);
+  bal_probe_count++;
+  if (bal_fault_level != 0xFF && bal_fault_level > 1) {
+    snprintf(why, sizeof(why), "no cells selected, and fault level %u blocks balancing", bal_fault_level);
+    bal_set_phase(BAL_FAILED, why);
+  } else if (bal_since(now, bal_R_ms) >= BAL_RECOVERY_WINDOW_MS) {
+    bal_set_phase(BAL_FAILED, "0x293 shows no cells selected after closing (too late to retry)");
+  } else if (bal_rest_depends_on_temp()) {
+    if (rest + BAL_PROBE_STEP_S > BAL_PROBE_MAX_REST_S) {
+      snprintf(why, sizeof(why), "no cells selected after %lu min of rest; giving up", (unsigned long)(rest / 60));
+      bal_set_phase(BAL_FAILED, why);
+    } else {
+      bal_rest_floor_s = rest + BAL_PROBE_STEP_S;
+      snprintf(why, sizeof(why), "no cells selected at %lu min; opening, next try at %lu min",
+               (unsigned long)(rest / 60), (unsigned long)(bal_rest_floor_s / 60));
+      bal_probe_check_s = rest;
+      bal_set_phase(BAL_OPENING, why);
+    }
+  } else if (bal_recovery_attempts < BAL_MAX_RECOVERY_ATTEMPTS) {
+    bal_recovery_attempts++;
+    bal_set_phase(BAL_OPENING, "no cells selected; recovery: open, reset and try again");
+  } else {
+    bal_set_phase(BAL_FAILED, "0x293 shows no cells selected after closing");
+  }
+  // After the phase change, so that logging doesn't delay the opening.
+  bal_log("probe %u: closed %lu ms, 0x293 = %02X %02X %02X %02X %02X %02X %02X %02X, fault level %u", bal_probe_count,
+          (unsigned long)bal_last_close_ms, bal_293_raw[0], bal_293_raw[1], bal_293_raw[2], bal_293_raw[3],
+          bal_293_raw[4], bal_293_raw[5], bal_293_raw[6], bal_293_raw[7], bal_fault_level);
+}
+
 void MgGen1Battery::bal_on_timeout(uint16_t state) {
   if (!bal_phase_active()) {
     bal_seq_running = false;
@@ -645,6 +955,20 @@ void MgGen1Battery::bal_on_timeout(uint16_t state) {
       return;
     }
     bal_reset_sent_ms = 0;
+  }
+  if (state == MG_STATE_BAL_PRE_REST || state == MG_STATE_BAL_POST_REST) {
+    // Optional read: a BMU without this DID may just not answer.
+    if (bal_restdid != BAL_RESTDID_COUNTS) {
+      bal_log("no answer to 0xB0E4: using the clock");
+      bal_restdid = BAL_RESTDID_UNUSABLE;
+      bal_did_absent = true;
+    }
+    if (state == MG_STATE_BAL_PRE_REST) {
+      bal_send_pre_clock(state);
+    } else {
+      bal_send_post_b064(state);
+    }
+    return;
   }
   bal_step_failed(state, "timeout");
 }
@@ -679,6 +1003,7 @@ void MgGen1Battery::bal_after_clock_read(unsigned long now) {
 
   // Did the current boot live long enough to write a new stamp? R_ms is earlier than the
   // real boot, so this errs on the side of assuming it did.
+  bool late = false;
   if (bal_R_ms != 0) {
     const uint32_t lived_s = (uint32_t)(bal_since(now, bal_R_ms) / 1000);
     const uint32_t limit = bal_boot_kind == BAL_KIND_HEADSTART ? BAL_HEADSTART_STAMP_WRITE_S : BAL_STAMP_WRITE_S;
@@ -687,7 +1012,14 @@ void MgGen1Battery::bal_after_clock_read(unsigned long now) {
       bal_log("LATE: this boot has run %lu s since R (limit %lu): the stamp may have moved. T0 := %s",
               (unsigned long)lived_s, (unsigned long)limit, buf);
       bal_T0 = R;
+      late = true;
     }
+  }
+
+  // The BMU's own figure beats ours. Not after a late reset: the counter runs on from boot, so it
+  // wouldn't show a moved stamp until the next one (bal_check_rest_after_boot() picks that up).
+  if (!late && !bal_closed_this_boot && bal_restdid == BAL_RESTDID_COUNTS && bal_restdid_fresh) {
+    bal_anchor_T0(R, "before the reset");
   }
 
   if (bal_T0 == 0) {
@@ -722,6 +1054,8 @@ void MgGen1Battery::bal_after_reset_reply(unsigned long now, bool confirmed_by_r
   bal_b064_postboot = 0;
   bal_postboot_clock = 0;
   bal_boot_kind = bal_reset_kind;
+  bal_restdid_boot_ms = 0;
+  bal_closed_this_boot = false;
 
   BalBoot& b = bal_boots[bal_boot_head];
   b.n = bal_boot_count;
@@ -760,9 +1094,14 @@ void MgGen1Battery::bal_after_reset_reply(unsigned long now, bool confirmed_by_r
   }
 }
 
+// The LFP and ZS firmwares choose the rest from the pack temperature; the MG5 NMC one uses a fixed 30 min.
+bool MgGen1Battery::bal_rest_depends_on_temp() const {
+  return datalayer_battery->info.chemistry == LFP || batteryType == BATTERY_TYPE_MG_ZS_44_NMC;
+}
+
 uint32_t MgGen1Battery::bal_required_rest_s(unsigned long now, int16_t* temp_dC) const {
   *temp_dC = INT16_MIN;
-  if (datalayer_battery->info.chemistry != LFP) {
+  if (!bal_rest_depends_on_temp()) {
     return BAL_REST_REQUIRED_NMC_S;
   }
   if (bal_temps_valid_ms == 0 || bal_since(now, bal_temps_valid_ms) > BAL_TEMP_STALE_MS) {
@@ -772,7 +1111,7 @@ uint32_t MgGen1Battery::bal_required_rest_s(unsigned long now, int16_t* temp_dC)
       (int16_t)(((int32_t)datalayer_battery->status.temperature_min_dC + datalayer_battery->status.temperature_max_dC) /
                 2);
   *temp_dC = t;
-  const int16_t te = t - BAL_LFP_TEMP_MARGIN_DC;
+  const int16_t te = t - BAL_REST_TEMP_MARGIN_DC;
   if (te >= 200) {
     return 60 * 60;
   } else if (te >= 0) {
@@ -788,15 +1127,18 @@ uint32_t MgGen1Battery::bal_required_rest_s(unsigned long now, int16_t* temp_dC)
 // pack has cooled, the target moves out and the loop carries on; if it has warmed, it moves in.
 void MgGen1Battery::bal_update_required_rest(unsigned long now) {
   int16_t t;
-  const uint32_t req = bal_required_rest_s(now, &t);
+  uint32_t req = bal_required_rest_s(now, &t);
+  if (req < bal_rest_floor_s) {
+    req = bal_rest_floor_s;  // A probe at less than this showed 0 cells
+  }
   if (req != bal_rest_required_s) {
     if (t == INT16_MIN) {
       bal_log("required rest %lu -> %lu min (%s)", (unsigned long)(bal_rest_required_s / 60), (unsigned long)(req / 60),
-              datalayer_battery->info.chemistry == LFP ? "LFP, no valid temperature" : "NMC");
+              bal_rest_depends_on_temp() ? "LFP/ZS, no valid temperature" : "MG5 NMC");
     } else {
-      bal_log("required rest %lu -> %lu min (LFP, pack T %d.%d C; %d.%d C with margin)",
+      bal_log("required rest %lu -> %lu min (LFP/ZS, pack T %d.%d C; %d.%d C with margin)",
               (unsigned long)(bal_rest_required_s / 60), (unsigned long)(req / 60), t / 10, abs(t % 10),
-              (t - BAL_LFP_TEMP_MARGIN_DC) / 10, abs((t - BAL_LFP_TEMP_MARGIN_DC) % 10));
+              (t - BAL_REST_TEMP_MARGIN_DC) / 10, abs((t - BAL_REST_TEMP_MARGIN_DC) % 10));
     }
   }
   bal_rest_required_s = req;
@@ -816,7 +1158,8 @@ void MgGen1Battery::bal_schedule_next_loop_reset() {
 // ---- The state machine (called from transmit_can) ----
 
 void MgGen1Battery::balancing_tick(unsigned long now) {
-  if (bal_since(now, bal_last_tick_ms) < 100) {
+  if (bal_since(now, bal_last_tick_ms) <
+      ((bal_phase == BAL_CLOSING || bal_phase == BAL_CONFIRMING) ? BAL_FAST_TICK_MS : 100)) {
     return;
   }
   bal_last_tick_ms = now;
@@ -858,6 +1201,22 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
       bal_recovery_attempts = 0;
       bal_b064_prereset = 0;
       bal_b064_postboot = 0;
+      bal_restdid = BAL_RESTDID_UNKNOWN;
+      bal_restdid_s = 0;
+      bal_restdid_ms = 0;
+      bal_restdid_boot_ms = 0;
+      bal_restdid_prereset_s = 0;
+      bal_restdid_fresh = false;
+      bal_rest_lost_count = 0;
+      bal_probe_lost_count = 0;
+      bal_probe_check_s = 0;
+      bal_try_count = 0;
+      bal_did_absent = false;
+      bal_soc_max = bal_soc_min = 0xFF;
+      bal_probe_count = 0;
+      bal_rest_floor_s = 0;
+      bal_closed_this_boot = false;
+      bal_last_close_ms = 0;
       bal_closed_ms = 0;
       bal_open_ok_since_ms = 0;
       bal_cells_at_start = 0;
@@ -874,6 +1233,18 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
   }
 
   if (!bal_phase_active()) {
+    return;
+  }
+
+  // Overall time limit, but not while balancing, or closed or closing (that ends by itself shortly).
+  if (bal_phase != BAL_BALANCING && bal_phase != BAL_CONFIRMING && bal_hv_state != 2 && bal_hv_state != 3 &&
+      bal_since(now, bal_started_ms) / 1000 >= bal_run_limit_s()) {
+    char why[64];
+    snprintf(why, sizeof(why), "no balancing within the %lu min time limit", (unsigned long)(bal_run_limit_s() / 60));
+    bal_seq_running = false;
+    bal_next_reset_ms = 0;
+    bal_postboot_due_ms = 0;
+    bal_set_phase(BAL_ERROR, why);
     return;
   }
 
@@ -976,7 +1347,13 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
     case BAL_CLOSING:
       if (bal_hv_state == 3) {
         bal_closed_ms = now;
+        bal_closed_this_boot = true;
+        bal_293_since_close = 0;
         bal_set_phase(BAL_CONFIRMING, "contactors closed (HV state 3)");
+      } else if (bal_hv_state == 1 && bal_since(now, bal_R_ms) >= BAL_LOOP_INTERVAL_S * 1000UL) {
+        // Still open (e.g. no permission from the inverter): reset before the stamp is rewritten at
+        // 120 s, so the rest isn't lost while we wait. The next boot is a final one again.
+        bal_begin_reset(BAL_KIND_LOOP);
       } else if (!datalayer.system.status.inverter_allows_contactor_closing) {
         snprintf(bal_status, sizeof(bal_status), "waiting: the inverter doesn't allow contactor closing");
         bal_phase_since_ms = now;  // no timeout while we're blocked on the inverter
@@ -989,17 +1366,15 @@ void MgGen1Battery::balancing_tick(unsigned long now) {
 
     case BAL_CONFIRMING:
       if (bal_balancing_flag) {
-        char why[64];
-        snprintf(why, sizeof(why), "0x293: %u cells selected, %lu ms after closing", bal_cells_selected,
-                 (unsigned long)bal_since(now, bal_closed_ms));
+        char why[96];
+        bal_record_try(now, bal_cells_selected);
+        snprintf(why, sizeof(why), "0x293: %u cells selected, %lu ms after closing, after %lu min of rest",
+                 bal_cells_selected, (unsigned long)bal_since(now, bal_closed_ms),
+                 (unsigned long)(bal_final_rest_s() / 60));
         bal_set_phase(BAL_BALANCING, why);
-      } else if (bal_since(now, bal_closed_ms) > BAL_CONFIRM_TIMEOUT_MS) {
-        if (bal_recovery_attempts < BAL_MAX_RECOVERY_ATTEMPTS && bal_since(now, bal_R_ms) < BAL_RECOVERY_WINDOW_MS) {
-          bal_recovery_attempts++;
-          bal_set_phase(BAL_OPENING, "no balancing flag; recovery: open, reset and try again");
-        } else {
-          bal_set_phase(BAL_FAILED, "no 0x293 balancing flag after closing");
-        }
+      } else if (bal_since(now, bal_closed_ms) >= BAL_CONFIRM_MAX_MS ||
+                 (bal_since(now, bal_closed_ms) >= BAL_CONFIRM_MS && bal_293_since_close >= BAL_CONFIRM_MIN_FRAMES)) {
+        bal_probe_failed(now);
       }
       break;
 
@@ -1063,6 +1438,61 @@ static String bal_check(bool ok, const char* text) {
   return s;
 }
 
+// "Rest needed" and "Tries" rows: what this run found out about how long the pack has to rest.
+void MgGen1Battery::bal_rest_needed_html(String& s) {
+  if (bal_try_count == 0) {
+    return;
+  }
+  char buf[200];
+  const BalTry& last = bal_tries[bal_try_count - 1];
+  uint32_t too_short = 0;  // Longest rest that gave 0 cells
+  for (uint8_t i = 0; i < bal_try_count; i++) {
+    if (bal_tries[i].cells == 0 && bal_tries[i].rest_s > too_short) {
+      too_short = bal_tries[i].rest_s;
+    }
+  }
+  char temp[24] = "";
+  if (last.temp_dC != INT16_MIN) {
+    snprintf(temp, sizeof(temp), " at %s%d.%d C", last.temp_dC < 0 ? "-" : "", abs(last.temp_dC) / 10,
+             abs(last.temp_dC) % 10);
+  }
+  const unsigned long mins = last.rest_s / 60;
+  String v;
+  if (last.cells == 0) {
+    snprintf(buf, sizeof(buf), "not found: more than %lu min%s, or something else is blocking it", mins, temp);
+  } else if (too_short != 0 && bal_rest_depends_on_temp()) {
+    snprintf(buf, sizeof(buf), "<b style='color:#69f0ae'>between %lu and %lu min</b>%s",
+             (unsigned long)(too_short / 60), mins, temp);
+  } else {
+    snprintf(buf, sizeof(buf), "<b style='color:#69f0ae'>%lu min was enough</b>%s (first rest tried; less might do)",
+             mins, temp);
+  }
+  v += buf;
+  if (last.cells != 0) {
+    snprintf(buf, sizeof(buf), "; balancing began %lu h %02lu min after Start", (unsigned long)(last.run_s / 3600),
+             (unsigned long)(last.run_s / 60 % 60));
+    v += buf;
+  }
+  bal_row(s, "Rest needed", v);
+
+  String t;
+  for (uint8_t i = 0; i < bal_try_count; i++) {
+    const BalTry& b = bal_tries[i];
+    if (i != 0) {
+      t += "<br>";
+    }
+    snprintf(buf, sizeof(buf), "%lu min rest: ", (unsigned long)(b.rest_s / 60));
+    t += buf;
+    if (b.cells != 0) {
+      snprintf(buf, sizeof(buf), "balancing, %u cells selected", b.cells);
+    } else {
+      snprintf(buf, sizeof(buf), "0 cells selected, opened after %lu ms", (unsigned long)b.closed_ms);
+    }
+    t += buf;
+  }
+  bal_row(s, "Tries", t);
+}
+
 String MgGen1Battery::bal_get_html() {
   const unsigned long now = millis();
   String s;
@@ -1096,9 +1526,14 @@ String MgGen1Battery::bal_get_html() {
     String v;
     bal_cu(v, bal_since(now, bal_started_ms));
     v += " ago; boots (resets) done: " + String(bal_boot_count) + ", T0 restarts: " + String(bal_restart_count) +
-         ", recovery attempts: " + String(bal_recovery_attempts);
+         ", recovery attempts: " + String(bal_recovery_attempts) + ", rest rollbacks: " + String(bal_rest_lost_count);
+    if (active && bal_phase != BAL_BALANCING) {
+      snprintf(buf, sizeof(buf), "; gives up after %lu h", (unsigned long)(bal_run_limit_s() / 3600));
+      v += buf;
+    }
     bal_row(s, "Run started", v);
   }
+  bal_rest_needed_html(s);
 
   // Clock and rest
   if (bal_last_clock != 0) {
@@ -1113,17 +1548,18 @@ String MgGen1Battery::bal_get_html() {
   if (bal_T0 != 0) {
     bal_format_clock(bal_T0, clk, sizeof(clk));
     String v = clk;
-    v += " <span style='color:#aaa'>(stored 0x9435 stamp is at or before this)</span>";
+    v += bal_restdid == BAL_RESTDID_COUNTS ? " <span style='color:#aaa'>(from the BMU's rest counter)</span>"
+                                           : " <span style='color:#aaa'>(stored stamp is at or before this)</span>";
     bal_row(s, "T0", v);
     bal_format_clock(bal_T0 + bal_rest_required_s, clk, sizeof(clk));
     String tv = clk;
-    if (datalayer_battery->info.chemistry == LFP) {
+    if (bal_rest_depends_on_temp()) {
       if (bal_rest_temp_dC == INT16_MIN) {
-        snprintf(buf, sizeof(buf), " <span style='color:#aaa'>(LFP, no valid temperature: %lu min)</span>",
+        snprintf(buf, sizeof(buf), " <span style='color:#aaa'>(LFP/ZS, no valid temperature: %lu min)</span>",
                  (unsigned long)(bal_rest_required_s / 60));
       } else {
         snprintf(buf, sizeof(buf),
-                 " <span style='color:#aaa'>(LFP at %d.%d C: %lu min; re-chosen before each reset)</span>",
+                 " <span style='color:#aaa'>(LFP/ZS at %d.%d C: %lu min; re-chosen before each reset)</span>",
                  bal_rest_temp_dC / 10, abs(bal_rest_temp_dC % 10), (unsigned long)(bal_rest_required_s / 60));
       }
       tv += buf;
@@ -1210,13 +1646,24 @@ String MgGen1Battery::bal_get_html() {
   }
   if (bal_phase == BAL_CONFIRMING) {
     String v;
-    bal_cd(v, (long)(bal_closed_ms + BAL_CONFIRM_TIMEOUT_MS) - (long)now);
+    bal_cd(v, (long)(bal_closed_ms + BAL_CONFIRM_MS) - (long)now);
     bal_row(s, "Confirm timeout", v);
   }
   if (bal_postboot_clock != 0 || bal_b064_postboot != 0 || bal_b064_prereset != 0) {
     snprintf(buf, sizeof(buf), "before last reset %lu s, early in this boot %lu s", (unsigned long)bal_b064_prereset,
              (unsigned long)bal_b064_postboot);
     bal_row(s, "0xB064 running time", String(buf));
+  }
+
+  if (bal_restdid_ms != 0) {
+    String v;
+    snprintf(buf, sizeof(buf), "%lu s, read ", (unsigned long)bal_restdid_s);
+    v += buf;
+    bal_cu(v, bal_since(now, bal_restdid_ms));
+    v += bal_restdid == BAL_RESTDID_COUNTS     ? " ago (counts seconds: in use)"
+         : bal_restdid == BAL_RESTDID_UNUSABLE ? " ago (not a rest counter on this BMU: using the clock)"
+                                               : " ago (not checked yet)";
+    bal_row(s, "0xB0E4 rest counter", v);
   }
 
   // Live BMU status
@@ -1304,6 +1751,29 @@ String MgGen1Battery::bal_get_html() {
     snprintf(buf, sizeof(buf), "temperatures %d / %d dC", datalayer_battery->status.temperature_min_dC,
              datalayer_battery->status.temperature_max_dC);
     v += bal_check(true, buf);
+    v += "<br>";
+    // The rest the BMU saw at the final boot, or what the next boot would see if we're still looping.
+    const bool at_final = bal_T0 != 0 && bal_boot_kind == BAL_KIND_FINAL && bal_R > bal_T0;
+    if (at_final || (active && bal_T0 != 0 && bal_last_clock != 0)) {
+      const uint32_t ref = at_final ? bal_R : bal_last_clock + (uint32_t)(bal_since(now, bal_last_clock_ms) / 1000);
+      const uint32_t rest = ref > bal_T0 ? ref - bal_T0 : 0;
+      snprintf(buf, sizeof(buf), "rest %lu min%s (&gt; %lu min; %s)", (unsigned long)(rest / 60),
+               at_final ? " at the final boot" : " so far", (unsigned long)(bal_rest_required_s / 60),
+               bal_restdid == BAL_RESTDID_COUNTS ? "from the BMU" : "estimated from the clock");
+      v += bal_check(rest >= bal_rest_required_s, buf);
+    } else {
+      v += bal_check(false, "rest: not measured (starts with the first reset)");
+    }
+    if (bal_soc_max != 0xFF) {
+      const int d = bal_soc_max - bal_soc_min;
+      snprintf(buf, sizeof(buf), "BMU cell SOC %u%% max / %u%% min: %s (only reliable once rested)", bal_soc_max,
+               bal_soc_min,
+               d <= 2   ? "level"
+               : d == 3 ? "borderline"
+                        : "needs balancing");
+      v += "<br>";
+      v += bal_check(d >= 3, buf);
+    }
     bal_row(s, "Preconditions", v);
 
     String c;

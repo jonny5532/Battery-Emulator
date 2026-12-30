@@ -61,6 +61,7 @@ class MgGen1Battery : public UdsCanBattery {
     BAL_FAILED,           // Closed but balancing never showed up
     BAL_ERROR,            // Gave up (UDS failures, no contactor feedback, ...)
     BAL_COMPLETED,        // The BMU ended the session normally (0x293 byte 2 bit 2)
+    BAL_LEVEL,            // Rested, and the BMU's own cell SOCs say there's nothing to balance (never closed)
     BAL_ABORTED,          // Balancing ended without the completed bit (new fault, contactors opened, ...)
   };
   // What a reset sequence is for.
@@ -81,6 +82,20 @@ class MgGen1Battery : public UdsCanBattery {
   void bal_schedule_next_loop_reset();
   uint32_t bal_required_rest_s(unsigned long now, int16_t* temp_dC) const;
   void bal_update_required_rest(unsigned long now);
+  bool bal_rest_depends_on_temp() const;
+  bool bal_send_after_b064(uint16_t failed_state);
+  bool bal_send_pre_clock(uint16_t failed_state);
+  bool bal_send_post_b064(uint16_t failed_state);
+  void bal_handle_rest_counter(uint16_t state, const uint8_t* data, uint16_t len, unsigned long now);
+  void bal_anchor_T0(uint32_t clock, const char* when);
+  void bal_check_rest_after_boot();
+  void bal_check_level();
+  void bal_probe_failed(unsigned long now);
+  bool bal_rest_lost(uint32_t from_s, uint32_t to_s, const char* when);
+  uint32_t bal_final_rest_s() const { return bal_R > bal_T0 ? bal_R - bal_T0 : 0; }
+  void bal_record_try(unsigned long now, uint8_t cells);
+  uint32_t bal_run_limit_s() const;
+  void bal_rest_needed_html(String& s);
   void bal_track_bmu_frame(unsigned long now);
   void bal_handle_0x293(const CAN_frame& rx_frame);
   void bal_handle_0x297(const CAN_frame& rx_frame);
@@ -100,7 +115,7 @@ class MgGen1Battery : public UdsCanBattery {
 
   // Clock values are BMU RTC seconds since 2000-01-01 (0 = unknown).
   uint32_t bal_T0 = 0;  // Both stamps (0x9435, 0x9343) are at or before this
-  // Rest the BMU needs at the final boot (s): 1800 for NMC; temperature-dependent for LFP.
+  // Rest the BMU needs at the final boot (s): 1800 for MG5 NMC; temperature-dependent for LFP and the ZS.
   // Re-evaluated at each reset, so a pack that cools past a threshold just loops for longer.
   uint32_t bal_rest_required_s = 1800;
   int16_t bal_rest_temp_dC = INT16_MIN;  // Temperature it was chosen for (INT16_MIN = unknown)
@@ -124,9 +139,35 @@ class MgGen1Battery : public UdsCanBattery {
   uint16_t bal_boot_count = 0;     // Resets done in this run
   uint16_t bal_restart_count = 0;  // Times T0 had to be moved (late reset, clock jump)
   uint8_t bal_recovery_attempts = 0;
-  uint32_t bal_b064_postboot = 0;  // 0xB064 running time read early in the current boot
-  uint32_t bal_b064_prereset = 0;  // 0xB064 read just before the last reset
+
+  // Brief closes ("probes") that ask the BMU whether it has rested enough.
+  uint8_t bal_probe_count = 0;        // Probes that showed 0 cells
+  uint32_t bal_rest_floor_s = 0;      // After a failed probe: don't try again before this much rest
+  bool bal_closed_this_boot = false;  // Contactors closed since the last reset
+  uint8_t bal_293_since_close = 0;    // 0x293 frames since the close
+  uint32_t bal_last_close_ms = 0;     // How long the last failed probe kept the contactors closed
+  uint32_t bal_b064_postboot = 0;     // 0xB064 running time read early in the current boot
+  uint32_t bal_b064_prereset = 0;     // 0xB064 read just before the last reset
   uint32_t bal_postboot_clock = 0;
+
+  // The BMU's own rest counter (DID 0xB0E4 bytes 0-3: rest at boot + uptime, in seconds). Only the
+  // ZS firmware is known to have it, and the same DID means something else on the MG5, so it is used
+  // only once two reads within one boot have shown it counting seconds.
+  enum BalRestDid : uint8_t { BAL_RESTDID_UNKNOWN, BAL_RESTDID_COUNTS, BAL_RESTDID_UNUSABLE };
+  BalRestDid bal_restdid = BAL_RESTDID_UNKNOWN;
+  uint32_t bal_restdid_s = 0;             // Last value read
+  unsigned long bal_restdid_ms = 0;       // When it was read (0 = not yet)
+  uint32_t bal_restdid_boot_s = 0;        // Value read early in the current boot...
+  unsigned long bal_restdid_boot_ms = 0;  // ...and when (0 = not read in this boot)
+  bool bal_restdid_fresh = false;         // Read within the current UDS sequence
+  uint32_t bal_restdid_prereset_s = 0;    // Value just before the last reset (0 = not read)
+  // Bytes 4 and 5 of the same DID: highest and lowest cell SOC (%). Both the ZS and the MG5 have these.
+  bool bal_did_absent = false;  // Refused, unanswered or malformed: stop reading it
+  uint8_t bal_soc_max = 0xFF;   // 0xFF = unknown
+  uint8_t bal_soc_min = 0xFF;
+  uint8_t bal_rest_lost_count = 0;   // Times the rest rolled back in this run
+  uint8_t bal_probe_lost_count = 0;  // ...of which straight after a failed probe
+  uint32_t bal_probe_check_s = 0;    // Rest a failed probe started from, to compare after the reset (0 = none)
 
   // BMU frame liveness, to see the silence after each reset.
   unsigned long bal_last_bmu_frame_ms = 0;
@@ -143,9 +184,10 @@ class MgGen1Battery : public UdsCanBattery {
   unsigned long bal_last_297_ms = 0;
   uint8_t bal_293_raw[8] = {0};
   bool bal_293_seen = false;
-  // 0x293: byte 1 = cells still selected (0 = not balancing), byte 3 bit 0 = active (with byte 1 != 0),
+  // 0x293: byte 1 = cells still selected (0 = not balancing). Byte 3 bit 0 = active on the firmwares
+  // we have, but a ZS 44 kWh NMC pack sets it whenever the contactors are closed, so it isn't used.
   // byte 2 bit 2 = session completed normally (set ~0.1 s before byte 1 drops to 0 at the 8 h end).
-  bool bal_balancing_flag = false;     // byte 1 != 0 or byte 3 bit 0
+  bool bal_balancing_flag = false;     // byte 1 != 0
   uint8_t bal_cells_selected = 0;      // byte 1
   uint8_t bal_cells_at_start = 0;      // byte 1 when balancing first showed up in this run
   bool bal_completed_bit = false;      // byte 2 bit 2, live
@@ -154,6 +196,18 @@ class MgGen1Battery : public UdsCanBattery {
   unsigned long bal_flag_changed_ms = 0;
   unsigned long bal_closed_ms = 0;  // When HV state 3 was first seen in this attempt
   unsigned long bal_open_ok_since_ms = 0;
+
+  // Every close in this run and what the BMU made of it. Kept until the next start.
+  struct BalTry {
+    uint32_t rest_s;     // Rest at the boot
+    uint32_t closed_ms;  // How long the contactors were closed for before the decision
+    uint32_t run_s;      // Time since Start
+    int16_t temp_dC;     // Pack temperature (INT16_MIN = unknown)
+    uint8_t cells;       // Cells selected (0 = no balancing)
+  };
+  static const uint8_t BAL_MAX_TRIES = 8;
+  BalTry bal_tries[BAL_MAX_TRIES] = {};
+  uint8_t bal_try_count = 0;
 
   // History of the boots in this run.
   struct BalBoot {
@@ -298,10 +352,12 @@ class MgGen1Battery : public UdsCanBattery {
     MG_STATE_BAL_START = 0x10,
     MG_STATE_BAL_DIAG,       // 0x10 0x03
     MG_STATE_BAL_PRE_B064,   // 0x22 B0 64 (running time, before the reset)
+    MG_STATE_BAL_PRE_REST,   // 0x22 B0 E4 (rest counter, ZS firmware)
     MG_STATE_BAL_PRE_CLOCK,  // 0x22 B0 6D (RTC, R) - read last, just before the reset
     MG_STATE_BAL_RESET,      // 0x11 0x01
     MG_STATE_BAL_POST_START,
     MG_STATE_BAL_POST_CLOCK,  // 0x22 B0 6D early in the new boot
+    MG_STATE_BAL_POST_REST,   // 0x22 B0 E4 early in the new boot
     MG_STATE_BAL_POST_B064,   // 0x22 B0 64 early in the new boot
   };
   // CAN reception goes to pieces during OTA, so have long enough timeouts to
