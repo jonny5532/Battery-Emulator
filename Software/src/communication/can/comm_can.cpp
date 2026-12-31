@@ -1,7 +1,7 @@
 #include "comm_can.h"
 #include "../../lib/mcp2515_lite/mcp2515_lite.h"
 #include "../../lib/mcp2518fd_lite/mcp2518fd_lite.h"
-#include "../../lib/pierremolinaro-acan-esp32/ACAN_ESP32.h"
+#include "../../lib/twai_lite/twai_lite.h"
 #include "CanReceiver.h"
 #include "comm_can.h"
 #include "src/datalayer/datalayer.h"
@@ -14,8 +14,6 @@
 #include "src/devboard/utils/logging.h"
 #include "src/devboard/webserver/webserver_can_streaming.h"
 #include "utils.h"
-
-#include <esp_private/periph_ctrl.h>
 
 #include <algorithm>
 #include <map>
@@ -42,7 +40,6 @@ static void receive_frame_canfd_addon();
 static void receive_frame_canfd_addon_2();
 static void map_can_frame_to_variable(CAN_frame* rx_frame, CAN_Interface interface);
 static void print_can_frame(CAN_frame frame, CAN_Interface interface, frameDirection msgDir);
-static uint32_t init_native_can(CAN_Speed speed, gpio_num_t tx_pin, gpio_num_t rx_pin);
 static bool begin_canfd();
 static bool begin_canfd_2();
 
@@ -51,8 +48,7 @@ void register_can_receiver(CanReceiver* receiver, CAN_Interface interface, CAN_S
   DEBUG_PRINTF("CAN receiver registered, total: %d\n", can_receivers.size());
 }
 
-static ACAN_ESP32_Settings* settingsespcan = nullptr;
-static CAN_Speed native_can_speed;
+static TWAI_Lite twai_lite;
 
 static uint32_t quartz_frequency;
 
@@ -98,31 +94,11 @@ bool init_CAN() {
       return false;
     }
 
-    const uint32_t errorCode = init_native_can(nativeIt->second.speed, tx_pin, rx_pin);
-    if (errorCode == 0) {
+    if (twai_lite.begin({(uint32_t)nativeIt->second.speed * 1000UL}, tx_pin, rx_pin)) {
       native_can_initialized = true;
       logging.println("Native Can ok");
-      logging.print("Bit Rate prescaler: ");
-      logging.println(settingsespcan->mBitRatePrescaler);
-      logging.print("Time Segment 1:     ");
-      logging.println(settingsespcan->mTimeSegment1);
-      logging.print("Time Segment 2:     ");
-      logging.println(settingsespcan->mTimeSegment2);
-      logging.print("RJW:                ");
-      logging.println(settingsespcan->mRJW);
-      logging.print("Triple Sampling:    ");
-      logging.println(settingsespcan->mTripleSampling ? "yes" : "no");
-      logging.print("Actual bit rate:    ");
-      logging.print(settingsespcan->actualBitRate());
-      logging.println(" bit/s");
-      logging.print("Exact bit rate ?    ");
-      logging.println(settingsespcan->exactBitRate() ? "yes" : "no");
-      logging.print("Sample point:       ");
-      logging.print(settingsespcan->samplePointFromBitStart());
-      logging.println("%");
     } else {
-      logging.print("Error Native Can: 0x");
-      logging.println(errorCode, HEX);
+      logging.println("Native CAN init failed");
       return false;
     }
   }
@@ -324,22 +300,18 @@ void transmit_can_frame_to_interface(const CAN_frame* tx_frame, CAN_Interface in
 
   switch (interface) {
     case CAN_NATIVE: {
-      if (tx_frame->DLC > sizeof(CANMessage::data)) {
+      if (tx_frame->DLC > sizeof(TWAI_Lite_Frame::data)) {
         // An FD-length frame cannot be sent on a classic CAN interface (a CAN-FD
         // battery configured on it produces these), and copying it below would
         // overflow frame.data on the stack.
         datalayer.system.info.can_native_send_fail = true;
         break;
       }
-      CANMessage frame;
-      frame.id = tx_frame->ID;
-      frame.ext = tx_frame->ext_ID;
-      frame.len = tx_frame->DLC;
-      for (uint8_t i = 0; i < frame.len; i++) {
-        frame.data[i] = tx_frame->data.u8[i];
-      }
 
-      if (!ACAN_ESP32::can.tryToSend(frame)) {
+      TWAI_Lite_Frame frame;
+      copy_can_frame_to_twai_lite_frame(*tx_frame, frame);
+
+      if (!twai_lite.sendFrame(frame)) {
         datalayer.system.info.can_native_send_fail = true;
       }
     } break;
@@ -400,34 +372,43 @@ void receive_can() {
 
 static void
 receive_frame_can_native() {  // This section checks if we have a complete CAN message incoming on native CAN port
-  CANMessage frame;
+  TWAI_Lite_Frame frame;
 
   uint8_t count = 0;
-  while (count++ < 16 && ACAN_ESP32::can.available()) {
-    if (ACAN_ESP32::can.receive(frame)) {
+  while (count++ < 16 && twai_lite.receiveFrame(frame)) {
+    CAN_frame rx_frame = {};
+    copy_twai_lite_frame_to_can_frame(frame, rx_frame);
 
-      CAN_frame rx_frame = {};
-      rx_frame.ID = frame.id;
-      rx_frame.ext_ID = frame.ext;
-      rx_frame.DLC = frame.len;
-      rx_frame.FD = false;
-      for (uint8_t i = 0; i < frame.len && i < 8; i++) {
-        rx_frame.data.u8[i] = frame.data[i];
-      }
-
-      //message incoming, pass it on to the handler
-      map_can_frame_to_variable(&rx_frame, CAN_NATIVE);
-    }
+    //message incoming, pass it on to the handler
+    map_can_frame_to_variable(&rx_frame, CAN_NATIVE);
   }
 
-  auto flags = ACAN_ESP32::can.statusRegister();
-  if ((flags & TWAI_BUS_OFF_ST) != 0) {
-    // Bus off, reset the CAN controller
-    change_can_speed(CAN_Interface::CAN_NATIVE, native_can_speed);
+  // errorFlags() reports each change once, hasErrorStatus() for as long as it
+  // lasts (safety.cpp clears the event again when this stops being set)
+  const uint8_t can_err_flags = twai_lite.errorFlags();
+  if ((can_err_flags & ~TWAI_Lite::ERR_RX_LOST) || twai_lite.hasErrorStatus()) {
     datalayer.system.info.can_native_bus_error = true;
   }
-  if ((flags & TWAI_ERR_ST) != 0) {
-    datalayer.system.info.can_native_bus_error = true;
+
+  // Log at most once a second, a faulty bus can raise these continuously
+  static uint8_t unlogged_flags = 0;
+  static uint32_t last_log_ms = 0;
+  unlogged_flags |= can_err_flags;
+  if (unlogged_flags && millis() - last_log_ms >= 1000) {
+    logging.printf("Native CAN errors: %s%s%s%s(tec=%u rec=%u)\n", (unlogged_flags & TWAI_Lite::ERR_EWL) ? "EWL " : "",
+                   (unlogged_flags & TWAI_Lite::ERR_BUS_OFF) ? "BUS_OFF " : "",
+                   (unlogged_flags & TWAI_Lite::ERR_RX_EWL) ? "RX_EWL " : "",
+                   (unlogged_flags & TWAI_Lite::ERR_RX_LOST) ? "RX_LOST " : "", twai_lite.tec(), twai_lite.rec());
+    unlogged_flags = 0;
+    last_log_ms = millis();
+  }
+
+  // The controller stays off the bus after a bus-off until recovery is started.
+  // Leave some time between recoveries, so that a lasting fault does not have us
+  // disturbing the bus every few ms.
+  static uint32_t last_recovery_ms = 0;
+  if (twai_lite.busOff() && millis() - last_recovery_ms >= 100 && twai_lite.recover()) {
+    last_recovery_ms = millis();
   }
 }
 
@@ -630,8 +611,8 @@ size_t format_can_frame(char* buffer, size_t len, const CAN_frame& frame, CAN_In
 }
 
 void stop_can() {
-  if (can_receivers.find(CAN_NATIVE) != can_receivers.end()) {
-    ACAN_ESP32::can.end();
+  if (native_can_initialized) {
+    twai_lite.pause(true);
   }
 
   if (can2515) {
@@ -648,8 +629,8 @@ void stop_can() {
 }
 
 void restart_can() {
-  if (can_receivers.find(CAN_NATIVE) != can_receivers.end()) {
-    ACAN_ESP32::can.begin(*settingsespcan);
+  if (native_can_initialized) {
+    twai_lite.pause(false);
   }
 
   if (can2515) {
@@ -665,42 +646,10 @@ void restart_can() {
   }
 }
 
-// Initialize the native CAN interface with the given speed and pins.
-// This can be called repeatedly to change the interface speed (as some
-// batteries require).
-static uint32_t init_native_can(CAN_Speed speed, gpio_num_t tx_pin, gpio_num_t rx_pin) {
-
-  // TODO: check whether this is necessary? It seems to help with
-  // reinitialization.
-  twai_periph_reset(0);
-
-  if (settingsespcan != nullptr) {
-    delete settingsespcan;
-  }
-
-  native_can_speed = speed;
-
-  // Create a new settings object (as it does the bitrate calcs in the constructor)
-  settingsespcan = new ACAN_ESP32_Settings((int)speed * 1000UL);
-  settingsespcan->mRequestedCANMode = ACAN_ESP32_Settings::NormalMode;
-  settingsespcan->mTxPin = tx_pin;
-  settingsespcan->mRxPin = rx_pin;
-
-  // (Re)start the CAN interface
-  return ACAN_ESP32::can.begin(*settingsespcan);
-}
-
 // Change the speed of the given CAN interface. Returns true if successful.
 bool change_can_speed(CAN_Interface interface, CAN_Speed speed) {
-  if (interface == CAN_Interface::CAN_NATIVE && settingsespcan != nullptr) {
-    // Reinitialize the native CAN interface with the new speed
-    const uint32_t errorCode = init_native_can(speed, settingsespcan->mTxPin, settingsespcan->mRxPin);
-    if (errorCode != 0) {
-      logging.print("Error Native Can: 0x");
-      logging.println(errorCode, HEX);
-      return false;
-    }
-    return true;
+  if (interface == CAN_Interface::CAN_NATIVE) {
+    return twai_lite.changeSpeed({(uint32_t)speed * 1000UL});
   } else if (interface == CAN_Interface::CAN_ADDON_MCP2515 && can2515) {
     can2515->changeSpeed({(int)speed * 1000UL, quartz_frequency});
     return true;
